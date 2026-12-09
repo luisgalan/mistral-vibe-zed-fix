@@ -23,7 +23,11 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSuccessResult,
 )
 from mistralai_vibe_local_harness.vibe import _sandbox_helper
-from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
+from mistralai_vibe_local_harness.vibe._runtime_config import (
+    FileToolHost,
+    FileToolHostUnavailable,
+    LocalRuntimeAdapterConfig,
+)
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SandboxAdapter,
     run_helper,
@@ -251,7 +255,7 @@ async def _run_file_tool(
             additional_read_roots,
         )
     )
-    request = {
+    request: dict[str, JsonValue] = {
         "tool": tool.name,
         "arguments": arguments,
         # A new file's default line ending comes from the platform on the
@@ -279,6 +283,17 @@ async def _run_file_tool(
     # one that interleaves a write returns either the whole before-state or
     # the whole after-state, never a torn one.
     async with _file_tool_lock(raw_path, config, authorized_path):
+        if (
+            config.file_tool_host is not None
+            and sandbox is None
+            and tool.name in {"write_file", "edit"}
+        ):
+            try:
+                return await _run_file_tool_via_host(request, config.file_tool_host)
+            except FileToolHostUnavailable:
+                # The host does not serve this path after all; the local disk
+                # is the same file, and the tool is about to write it anyway.
+                pass
         if on_host or sandbox is None:
             return await asyncio.to_thread(_sandbox_helper.run_file_tool, request)
         return await run_helper(
@@ -288,6 +303,45 @@ async def _run_file_tool(
             timeout=SANDBOX_FILE_TOOL_TIMEOUT_SECONDS,
             crashes=config.helper_crashes,
         )
+
+
+async def _run_file_tool_via_host(
+    request: Mapping[str, JsonValue], host: FileToolHost
+) -> JsonValue:
+    """Run a file tool against the host's copy of the file, not the disk.
+
+    The helper still matches, normalizes and previews the edit. Only its read
+    and write go to the host, whose editor then owns the change and can put it
+    in its own review flow.
+    """
+    loop = asyncio.get_running_loop()
+
+    def read(path: Path) -> bytes | None:
+        try:
+            text = asyncio.run_coroutine_threadsafe(
+                host.read_text_file(str(path)), loop
+            ).result()
+        except FileToolHostUnavailable:
+            raise
+        except Exception as exc:
+            raise FileToolHostUnavailable(str(exc)) from exc
+        return None if text is None else text.encode("utf-8")
+
+    def write(path: Path, content: str) -> None:
+        try:
+            asyncio.run_coroutine_threadsafe(
+                host.write_text_file(str(path), content), loop
+            ).result()
+        except FileToolHostUnavailable:
+            raise
+        except Exception as exc:
+            raise ValueError(
+                f"Could not write {path} through the editor: {exc}"
+            ) from exc
+
+    return await asyncio.to_thread(
+        _sandbox_helper.run_file_tool, request, reader=read, writer=write
+    )
 
 
 _FILE_TOOL_LOCKS: dict[str, asyncio.Lock] = {}

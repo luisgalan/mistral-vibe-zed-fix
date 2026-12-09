@@ -113,7 +113,11 @@ from vibe.app_server._unified_scheduled_loops import unified_session_dir
 from vibe.app_server._workspace_assets import WorkspaceAssetsCache
 from vibe.app_server._worktree_session import session_harness_files
 from vibe.app_server.client import AppServerClient
-from vibe.app_server.client_tools import ClientToolHandler
+from vibe.app_server.client_tools import (
+    ClientFileTools,
+    ClientFileToolsUnavailable,
+    ClientToolHandler,
+)
 from vibe.app_server.connector_catalog import ConnectorCatalogService
 from vibe.app_server.models import (
     AgentStatsSnapshot,
@@ -980,6 +984,11 @@ class LocalHarnessOptions:
     # Vibe's own. Internal: nothing on the wire declares them. Requires the
     # Unified Harness.
     client_tools: ClientTools | None = field(default=None, kw_only=True)
+    # Files the connected client serves itself, such as an editor buffer. The
+    # file tools read and write through it for paths inside the session's
+    # workspace, so the client's own review flow sees each change. Internal:
+    # nothing on the wire declares it.
+    client_file_tools: ClientFileTools | None = field(default=None, kw_only=True)
     # The user config to read in place of the user config file, as the parsed
     # TOML document. Saves to it stay in memory. Internal: an embedding host
     # serving many runs gives each its own.
@@ -988,6 +997,77 @@ class LocalHarnessOptions:
     # the model ahead of the project's AGENTS.md docs. Requires the Unified
     # Harness.
     project_instructions: str | None = field(default=None, kw_only=True)
+
+
+class _SessionFileToolHost:
+    """One session's files, served by the connected client.
+
+    Only paths under the session's own workspace reach the client: its editor
+    opens those, and the rest fall back to disk. A client that does not serve
+    files, or fails before writing, reports the path as unavailable so the tool
+    uses disk instead.
+    """
+
+    def __init__(self, tools: ClientFileTools, roots: Sequence[Path]) -> None:
+        self._tools = tools
+        # Bound by the runtime once it opens the Session: a new Session's ID is
+        # minted after this host is built.
+        self._session_id: str | None = None
+        self._roots = tuple(root.expanduser().resolve() for root in roots)
+
+    def bind_session(self, session_id: str) -> None:
+        self._session_id = session_id
+
+    def _served_session(self) -> str:
+        from mistralai_vibe_local_harness.vibe import FileToolHostUnavailable
+
+        if self._session_id is None:
+            raise FileToolHostUnavailable("The session is not open yet")
+        return self._session_id
+
+    def _within(self, path: str) -> bool:
+        try:
+            target = Path(path).expanduser().resolve()
+        except (OSError, ValueError):
+            return False
+        return any(target.is_relative_to(root) for root in self._roots)
+
+    async def read_text_file(self, path: str) -> str | None:
+        from mistralai_vibe_local_harness.vibe import FileToolHostUnavailable
+
+        if not self._within(path):
+            raise FileToolHostUnavailable(f"{path} is outside the client's workspace")
+        if not Path(path).exists():
+            return None
+        session_id = self._served_session()
+        try:
+            return await self._tools.read_text_file(session_id, path)
+        except ClientFileToolsUnavailable as exc:
+            raise FileToolHostUnavailable(str(exc)) from exc
+        except Exception as exc:
+            raise FileToolHostUnavailable(
+                f"The editor could not read {path}: {exc}"
+            ) from exc
+
+    async def write_text_file(self, path: str, content: str) -> None:
+        from mistralai_vibe_local_harness.vibe import FileToolHostUnavailable
+
+        if not self._within(path):
+            raise FileToolHostUnavailable(f"{path} is outside the client's workspace")
+        # Before the write: an unbound session has written nothing, so this is
+        # still a path the disk can serve.
+        session_id = self._served_session()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await self._tools.write_text_file(session_id, path, content)
+        except ClientFileToolsUnavailable as exc:
+            raise FileToolHostUnavailable(str(exc)) from exc
+        except Exception as exc:
+            # A failed write may have changed the buffer already. Falling back
+            # to disk could apply the edit twice, so this is a tool failure.
+            raise ValueError(
+                f"Could not write {path} through the editor: {exc}"
+            ) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -1213,6 +1293,7 @@ class HarnessProcess:
         shared: bool = False,
         sandbox: SandboxAdapter | None = None,
         client_tools: ClientTools | None = None,
+        client_file_tools: ClientFileTools | None = None,
         user_config: Mapping[str, Any] | None = None,
         project_instructions: str | None = None,
         agent_socket: AgentSocketMount | None = None,
@@ -1264,6 +1345,7 @@ class HarnessProcess:
         if user_config is not None:
             self.harness_files = replace(self.harness_files, user_config=user_config)
         self._sandbox = sandbox
+        self._client_file_tools = client_file_tools
         # The tool helper's crashes in a row in the sandbox, counted across
         # this process's sessions, as they share the sandbox. Made with the
         # first unified session.
@@ -2512,6 +2594,20 @@ class HarnessProcess:
                 if smart_approve and smart_approve_in_app_server
                 else None
             )
+            file_tool_host = (
+                _SessionFileToolHost(
+                    self._client_file_tools,
+                    (
+                        workspace_slot.workspace.cwd,
+                        *(
+                            Path(root).expanduser().resolve()
+                            for root in options.workspace_roots
+                        ),
+                    ),
+                )
+                if self._client_file_tools is not None and sandbox is None
+                else None
+            )
             return UnifiedRuntimeDerivation(
                 runtime=build_unified_runtime_snapshot(
                     orchestrator,
@@ -2868,6 +2964,7 @@ class HarnessProcess:
                     malformed_tool_calls_sink=malformed_tool_calls.record,
                     model_request_sink=model_requests.record,
                     sandbox=sandbox,
+                    file_tool_host=file_tool_host,
                     helper_crashes=helper_crashes,
                 ),
             )

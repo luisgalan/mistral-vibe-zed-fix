@@ -164,6 +164,8 @@ from mistralai_vibe_local_harness.vibe._route_profile import (
     rust_model_facts,
 )
 from mistralai_vibe_local_harness.vibe._runtime_config import (
+    FileToolHost,
+    FileToolHostUnavailable,
     LocalModelRoute,
     LocalProviderRoute,
     LocalRuntimeAdapterConfig,
@@ -270,6 +272,8 @@ __all__ = [
     "DeferredTurnStartResult",
     "ExternalCommittedHistory",
     "FailedWorktreeHistoryEntry",
+    "FileToolHost",
+    "FileToolHostUnavailable",
     "ForeignHookDefinition",
     "HarnessBackgroundProcessesRunningError",
     "HarnessCallbackClosedError",

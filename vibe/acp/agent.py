@@ -119,7 +119,7 @@ from vibe.acp.session_updates import (
     replay_session_updates,
     session_updates_for_event,
 )
-from vibe.acp.tool_io import AcpClientToolHandler
+from vibe.acp.tool_io import AcpClientFileTools, AcpClientToolHandler
 from vibe.acp.user_display_content import (
     USER_DISPLAY_CONTENT_META_KEY,
     parse_user_display_content_metadata,
@@ -575,6 +575,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self.sessions: dict[str, AcpSession] = {}
         self.client_capabilities: ClientCapabilities | None = None
         self.client_info: Implementation | None = None
+        self._client_file_tools: AcpClientFileTools | None = None
         self._harness_host = LocalHarnessHost()
         self._start_session = session_starter or self._harness_host.start
         self._passive_host: AppServerHost | None = None
@@ -814,6 +815,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                     ),
                     session=intent,
                     client_tool_handler=client_tool_handler,
+                    client_file_tools=self._client_file_tools,
                 )
             )
         except AppServerResponseError as exc:
@@ -837,6 +839,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             raise ConfigurationError(str(exc)) from exc
         session_id = acp_session_id or app_server.session_id
         client_tool_handler.bind_session(session_id)
+        if self._client_file_tools is not None:
+            self._client_file_tools.bind_session(app_server.session_id, session_id)
         commands = AcpCommandRegistry()
         # The app server owns dictation and narration: its voice pushes reach
         # the host under the ACP ext names they always had (see
@@ -877,6 +881,11 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         return bool(
             capabilities and capabilities.elicitation and capabilities.elicitation.form
         )
+
+    def _supports_client_fs(self) -> bool:
+        capabilities = self.client_capabilities
+        fs = capabilities.fs if capabilities is not None else None
+        return bool(fs and fs.read_text_file and fs.write_text_file)
 
     def _client_descriptor(self) -> ClientDescriptor:
         info = self.client_info
@@ -1297,6 +1306,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             logger.warning(
                 "Could not cancel the prompt of a closing session", exc_info=True
             )
+        if self._client_file_tools is not None:
+            self._client_file_tools.unbind_session(session.app_server.session_id)
         await session.close()
         self.sessions.pop(session_id, None)
         return True
@@ -1719,6 +1730,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             return
 
         saved_session_id = session.app_server.exit_summary().session_id
+        if self._client_file_tools is not None:
+            self._client_file_tools.unbind_session(session.app_server.session_id)
         await session.close()
         self.sessions.pop(session.id, None)
         if saved_session_id is not None:
@@ -1758,6 +1771,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
 
     def on_connect(self, conn: Client) -> None:
         self.client = conn
+        self._client_file_tools = AcpClientFileTools(
+            conn, supported=self._supports_client_fs
+        )
 
     async def _host_resources(self) -> AppServerHost:
         if self._passive_host is not None:
@@ -1768,6 +1784,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                     LocalHarnessOptions(
                         client=self._client_descriptor(),
                         session_options=SessionOptions(cwd=str(Path.cwd())),
+                        client_file_tools=self._client_file_tools,
                     )
                 )
         return self._passive_host

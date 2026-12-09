@@ -3921,6 +3921,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         workspace, adapter_config = self._resolve_local_config(
             metadata.cwd, adapter_config
         )
+        _serve_client_files(adapter_config, metadata)
         action_config = adapter_config or LocalRuntimeAdapterConfig(workspace=workspace)
         subagents = subagents or self._resolved_subagents()
         runtime_config_template = (
@@ -4481,6 +4482,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             stored.runtime_state.session_metadata.cwd,
             adapter_config_override or self._adapter_config(),
         )
+        _serve_client_files(adapter_config, stored.runtime_state.session_metadata)
         action_config = adapter_config or LocalRuntimeAdapterConfig(workspace=workspace)
 
         def publish_mcp_event(
@@ -7382,6 +7384,20 @@ def _executor_for_group(
             executor = factory(session_id)
         executors[group_name] = executor
     return executor
+
+
+def _serve_client_files(
+    adapter_config: LocalRuntimeAdapterConfig | None, metadata: SessionMetadataV1
+) -> None:
+    """Name the Session whose client serves its file tools, now that it has an ID.
+
+    A Host serving a file through an editor needs the Session the editor's
+    request belongs to, and only this Host can mint that ID. A subagent keeps
+    its root's: the editor knows one conversation, not each child session.
+    """
+    host = adapter_config.file_tool_host if adapter_config is not None else None
+    if host is not None and metadata.subagent_spawn_key is None:
+        host.bind_session(metadata.root_session_id)
 
 
 def _core_config(session_id: str) -> RustHarnessConfig:

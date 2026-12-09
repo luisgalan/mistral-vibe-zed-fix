@@ -368,13 +368,23 @@ def _past_listing_end_message(offset: int, entries: int) -> str:
 
 
 def write_file(
-    path: Path, content: str, *, sandbox: bool = False, workspace: Path | None = None
+    path: Path,
+    content: str,
+    *,
+    sandbox: bool = False,
+    workspace: Path | None = None,
+    reader: Callable[[Path], bytes | None] | None = None,
+    writer: Callable[[Path, str], None] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Write ``content`` atomically; also return the text it replaced, if small.
 
     Every ``\\n``, ``\\r\\n`` and ``\\r`` in ``content`` is a line break, and the
     file is written with one line ending: the replaced file's dominant one, or
     :func:`new_file_newline` for a new file or one without a line break.
+
+    ``reader`` supplies the file's current bytes and ``writer`` receives the
+    final text instead of the file system. A host that serves the file this way
+    owns the write, so its own editor sees it. Both default to the local disk.
     """
     if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
         raise ValueError(f"Content exceeds {MAX_WRITE_BYTES} bytes limit")
@@ -382,13 +392,26 @@ def write_file(
         raise ValueError(f"Path is a directory, not a file: {path}")
 
     file_existed = path.exists()
-    previous_content = _replaced_content(path) if file_existed else None
-    newline = (_existing_newline(path) if file_existed else None) or new_file_newline(
-        path, sandbox=sandbox, workspace=workspace
-    )
+    current = reader(path) if reader is not None else None
+    if current is not None:
+        existing = current.decode("utf-8")
+        previous_content = (
+            existing if len(current) <= MAX_WRITE_PREVIOUS_CONTENT_BYTES else None
+        )
+        newline = _dominant_newline(
+            existing[:MAX_NEWLINE_SNIFF_BYTES]
+        ) or new_file_newline(path, sandbox=sandbox, workspace=workspace)
+    else:
+        previous_content = _replaced_content(path) if file_existed else None
+        newline = (
+            _existing_newline(path) if file_existed else None
+        ) or new_file_newline(path, sandbox=sandbox, workspace=workspace)
     content = _from_lf(_to_lf(content), newline)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(path, content, "utf-8")
+    if writer is not None:
+        writer(path, content)
+    else:
+        _atomic_write_text(path, content, "utf-8")
     result = {
         "path": str(path),
         "bytes_written": len(content.encode("utf-8")),
@@ -405,6 +428,8 @@ def edit(
     replace_all: bool = False,
     sandbox: bool = False,
     workspace: Path | None = None,
+    reader: Callable[[Path], bytes | None] | None = None,
+    writer: Callable[[Path, str], None] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
     """Replace ``old_string`` with ``new_string``; return the result, line
     previews and the text the edit replaced.
@@ -414,14 +439,28 @@ def edit(
     file. Only the replaced passages are rewritten, with the line endings
     :func:`_replace_passages` picks; a file without a line break falls back
     to :func:`new_file_newline`.
+
+    ``reader`` supplies the file's current bytes and ``writer`` receives the
+    updated text instead of the file system. A host that serves the file this
+    way owns both, so its own editor sees the edit. Both default to the local
+    disk.
     """
-    handle, status = _open_file(path)
-    with handle:
-        if status.st_size > MAX_EDIT_FILE_SIZE_BYTES:
+    if reader is not None:
+        raw = reader(path)
+        if raw is None:
+            raise ValueError(f"File not found at: {path}")
+        if len(raw) > MAX_EDIT_FILE_SIZE_BYTES:
             raise ValueError(
                 f"File exceeds {MAX_EDIT_FILE_SIZE_BYTES} byte edit limit: {path}"
             )
-        raw = handle.read()
+    else:
+        handle, status = _open_file(path)
+        with handle:
+            if status.st_size > MAX_EDIT_FILE_SIZE_BYTES:
+                raise ValueError(
+                    f"File exceeds {MAX_EDIT_FILE_SIZE_BYTES} byte edit limit: {path}"
+                )
+            raw = handle.read()
     decoded, encoding = _decode_editable_text(raw, path)
     previews: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -441,6 +480,8 @@ def edit(
 
     if updated == decoded:
         warnings.append("the edit leaves the file unchanged")
+    elif writer is not None:
+        writer(path, updated)
     else:
         _atomic_write_text(path, updated, encoding)
 
@@ -812,7 +853,12 @@ def _edit_hint_snippet(lines: list[str]) -> str:
     return f"{snippet}\n[...]" if truncated else snippet
 
 
-def run_file_tool(request: Mapping[str, Any]) -> dict[str, Any]:
+def run_file_tool(
+    request: Mapping[str, Any],
+    *,
+    reader: Callable[[Path], bytes | None] | None = None,
+    writer: Callable[[Path, str], None] | None = None,
+) -> dict[str, Any]:
     """Resolve the target path, then run one file tool.
 
     ``request`` carries ``tool`` (``read_file``, ``write_file`` or ``edit``),
@@ -821,6 +867,10 @@ def run_file_tool(request: Mapping[str, Any]) -> dict[str, Any]:
     ``{"result": ..., "annotations": ...}``, plus ``image`` when the tool is
     ``read_file`` and ``previous_content`` with the pre-edit text when it is
     ``edit``.
+
+    ``reader`` and ``writer`` serve a host-owned file, as :func:`write_file`
+    and :func:`edit` describe; the helper process passes neither and uses the
+    local disk.
     """
     tool = request["tool"]
     arguments = request["arguments"]
@@ -855,7 +905,12 @@ def run_file_tool(request: Mapping[str, Any]) -> dict[str, Any]:
     workspace = Path(policy["cwd"]).expanduser().resolve()
     if tool == "write_file":
         result, previous_content = write_file(
-            path, arguments["content"], sandbox=sandbox, workspace=workspace
+            path,
+            arguments["content"],
+            sandbox=sandbox,
+            workspace=workspace,
+            reader=reader,
+            writer=writer,
         )
         return {"result": result, "annotations": previous_content}
     result, previews, previous_content = edit(
@@ -865,6 +920,8 @@ def run_file_tool(request: Mapping[str, Any]) -> dict[str, Any]:
         replace_all=bool(arguments.get("replace_all", False)),
         sandbox=sandbox,
         workspace=workspace,
+        reader=reader,
+        writer=writer,
     )
     return {
         "result": result,

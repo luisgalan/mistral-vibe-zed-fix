@@ -15,6 +15,25 @@ from vibe.app_server.protocol import (
 )
 
 
+class ClientFileToolsUnavailable(Exception):
+    """The connected client cannot serve files for this session."""
+
+
+class ClientFileTools(Protocol):
+    """File reads and writes the connected client serves, such as an editor
+    whose buffer holds the file's current content.
+
+    The session is the one the call names: a client serving several sessions
+    keeps each session's file view separate.
+    """
+
+    async def read_text_file(self, session_id: str, path: str) -> str | None: ...
+
+    async def write_text_file(
+        self, session_id: str, path: str, content: str
+    ) -> None: ...
+
+
 class ClientToolHandler(Protocol):
     async def read_text_file(
         self, params: ClientToolReadTextFileParams

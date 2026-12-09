@@ -11,7 +11,8 @@ from acp.schema import (
 )
 import pytest
 
-from vibe.acp.tool_io import AcpClientToolHandler
+from vibe.acp.tool_io import AcpClientFileTools, AcpClientToolHandler
+from vibe.app_server.client_tools import ClientFileToolsUnavailable
 from vibe.app_server.protocol import (
     ClientToolReadTextFileParams,
     ClientToolTerminalCreateParams,
@@ -121,3 +122,42 @@ async def test_acp_client_tool_handler_adapts_host_capabilities() -> None:
     assert update.kind == "execute"
     assert update.content is not None
     assert update.content[0].type == "terminal"
+
+
+@pytest.mark.asyncio
+async def test_acp_client_file_tools_forward_files_by_acp_session() -> None:
+    client = FakeAcpClient()
+    tools = AcpClientFileTools(cast(Client, client), supported=lambda: True)
+    tools.bind_session("app-session", "acp-session")
+
+    assert await tools.read_text_file("app-session", "/file") == "client contents"
+    await tools.write_text_file("app-session", "/file", "updated")
+
+    assert client.calls == [
+        ("read", {"session_id": "acp-session", "path": "/file"}),
+        ("write", {"session_id": "acp-session", "path": "/file", "content": "updated"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_acp_client_file_tools_refuse_an_unsupported_or_unbound_session() -> None:
+    client = FakeAcpClient()
+    unsupported = AcpClientFileTools(cast(Client, client), supported=lambda: False)
+    with pytest.raises(ClientFileToolsUnavailable):
+        await unsupported.read_text_file("app-session", "/file")
+
+    tools = AcpClientFileTools(cast(Client, client), supported=lambda: True)
+    with pytest.raises(ClientFileToolsUnavailable):
+        await tools.write_text_file("app-session", "/file", "updated")
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_acp_client_file_tools_forget_a_closed_session() -> None:
+    client = FakeAcpClient()
+    tools = AcpClientFileTools(cast(Client, client), supported=lambda: True)
+    tools.bind_session("app-session", "acp-session")
+    tools.unbind_session("app-session")
+
+    with pytest.raises(ClientFileToolsUnavailable):
+        await tools.read_text_file("app-session", "/file")

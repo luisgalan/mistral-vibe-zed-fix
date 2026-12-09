@@ -852,6 +852,7 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "env",
     "extra_headers",
     "execution_metadata_limit",
+    "file_tool_host",
     "helper_crashes",
     "http_transport_pool",
     "idle_starts",

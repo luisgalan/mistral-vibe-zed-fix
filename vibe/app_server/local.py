@@ -152,6 +152,7 @@ class LocalHarnessHost:
                 shared=self._shared,
                 sandbox=options.sandbox,
                 client_tools=options.client_tools,
+                client_file_tools=options.client_file_tools,
                 user_config=options.user_config,
                 project_instructions=options.project_instructions,
             )
@@ -161,6 +162,7 @@ class LocalHarnessHost:
         if (
             options.sandbox is not started.sandbox
             or options.client_tools is not started.client_tools
+            or options.client_file_tools is not started.client_file_tools
             or options.project_instructions != started.project_instructions
         ):
             raise RuntimeError(

@@ -348,6 +348,31 @@ class SessionWorkspace:
                 return sandbox_path(path)
 
 
+class FileToolHostUnavailable(Exception):
+    """The host cannot serve this file path, so the tool uses the local disk."""
+
+
+class FileToolHost(Protocol):
+    """Where a file tool reads and writes when the host serves the file itself.
+
+    A host that opens the file in an editor answers with that editor's current
+    content, so its own review flow sees the write too. Methods raise
+    :class:`FileToolHostUnavailable` for a path the host does not serve.
+    """
+
+    def bind_session(self, session_id: str) -> None:
+        """Name the Session these files belong to, once the Host has opened it.
+
+        The Host mints a Session's ID during ``start``, after the adapter config
+        that carries this host was built, so the ID arrives here late.
+        """
+        ...
+
+    async def read_text_file(self, path: str) -> str | None: ...
+
+    async def write_text_file(self, path: str, content: str) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class LocalRuntimeAdapterPorts:
     """Host-owned callbacks and live providers that must be rebound on fork."""
@@ -363,6 +388,7 @@ class LocalRuntimeAdapterPorts:
     malformed_tool_calls_sink: MalformedToolCallsSink | None = None
     model_request_sink: ModelRequestSink | None = None
     sandbox: SandboxAdapter | None = None
+    file_tool_host: FileToolHost | None = None
     helper_crashes: HelperCrashCount = field(
         default_factory=HelperCrashCount, compare=False
     )
@@ -527,6 +553,10 @@ class LocalRuntimeAdapterConfig:
     # and hooks stay on the host either way. A saved tool output is recorded
     # in Session storage and copied to where the tools run.
     sandbox: SandboxAdapter | None = None
+    # Where file writes read and write when the host serves the file, such as
+    # an editor whose buffer holds the current content. None uses the local
+    # disk. Ignored in a ``sandbox``: those tools run where the sandbox is.
+    file_tool_host: FileToolHost | None = field(default=None, compare=False, repr=False)
     # The tool helper's crashes in a row in ``sandbox``, shared by every
     # Session whose tools run there (see ``HelperCrashCount``).
     helper_crashes: HelperCrashCount = field(
@@ -674,6 +704,7 @@ class LocalRuntimeAdapterConfig:
             malformed_tool_calls_sink=self.malformed_tool_calls_sink,
             model_request_sink=self.model_request_sink,
             sandbox=self.sandbox,
+            file_tool_host=self.file_tool_host,
             helper_crashes=self.helper_crashes,
             http_transport_pool=self.http_transport_pool,
         )
@@ -697,6 +728,7 @@ class LocalRuntimeAdapterConfig:
             malformed_tool_calls_sink=ports.malformed_tool_calls_sink,
             model_request_sink=ports.model_request_sink,
             sandbox=ports.sandbox,
+            file_tool_host=ports.file_tool_host,
             helper_crashes=ports.helper_crashes,
             http_transport_pool=ports.http_transport_pool,
         )

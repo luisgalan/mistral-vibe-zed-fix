@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from acp import Client
 from acp.schema import EnvVariable, TerminalToolCallContent, ToolCallProgress
 
-from vibe.app_server.client_tools import ClientToolHandler
+from vibe.app_server.client_tools import ClientFileToolsUnavailable, ClientToolHandler
 from vibe.app_server.protocol import (
     ClientToolReadTextFileParams,
     ClientToolReadTextFileResponse,
@@ -115,3 +117,41 @@ class AcpClientToolHandler(ClientToolHandler):
             session_id=self._require_session_id(), terminal_id=params.terminal_id
         )
         return EmptyResponse()
+
+
+class AcpClientFileTools:
+    """The files an ACP client serves, by app-server session.
+
+    A resumed session keeps the editor's ID, which is not always the app
+    server's, so ``bind_session`` carries the mapping.
+    """
+
+    def __init__(self, client: Client, *, supported: Callable[[], bool]) -> None:
+        self._client = client
+        self._supported = supported
+        self._sessions: dict[str, str] = {}
+
+    def bind_session(self, app_server_session_id: str, acp_session_id: str) -> None:
+        self._sessions[app_server_session_id] = acp_session_id
+
+    def unbind_session(self, app_server_session_id: str) -> None:
+        self._sessions.pop(app_server_session_id, None)
+
+    def _acp_session_id(self, session_id: str) -> str:
+        if not self._supported():
+            raise ClientFileToolsUnavailable("The client does not serve files")
+        acp_session_id = self._sessions.get(session_id)
+        if acp_session_id is None:
+            raise ClientFileToolsUnavailable("The session is not bound to a client")
+        return acp_session_id
+
+    async def read_text_file(self, session_id: str, path: str) -> str | None:
+        response = await self._client.read_text_file(
+            session_id=self._acp_session_id(session_id), path=path
+        )
+        return response.content
+
+    async def write_text_file(self, session_id: str, path: str, content: str) -> None:
+        await self._client.write_text_file(
+            session_id=self._acp_session_id(session_id), path=path, content=content
+        )
