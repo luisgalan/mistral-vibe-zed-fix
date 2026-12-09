@@ -324,3 +324,30 @@ async def test_opening_a_session_binds_the_file_tool_host_to_it(tmp_path: Path) 
     session = await host.start(SessionStartParams(history_limit=1))
 
     assert files.bound == [session.session_id]
+
+
+@pytest.mark.asyncio
+async def test_a_config_applied_later_binds_its_own_file_tool_host(
+    tmp_path: Path,
+) -> None:
+    from mistralai_vibe_local_harness.session_protocol import SessionStartParams
+    from mistralai_vibe_local_harness.vibe import UnifiedHarnessSessionBackendHost
+    from mistralai_vibe_local_harness.vibe._host import _core_config
+
+    host = UnifiedHarnessSessionBackendHost(tmp_path / "sessions")
+    host.configure_runtime(
+        _core_config("runtime-template"),
+        LocalRuntimeAdapterConfig.at(
+            cwd=tmp_path, file_tool_host=FakeFileToolHost(None)
+        ),
+    )
+    session = await host.start(SessionStartParams(history_limit=1))
+
+    # The app server rebuilds the config as the session opens; the rebuilt one
+    # carries a fresh host, which must still name this session.
+    rebuilt = FakeFileToolHost(None)
+    session.apply_adapter_config(
+        LocalRuntimeAdapterConfig.at(cwd=tmp_path, file_tool_host=rebuilt)
+    )
+
+    assert rebuilt.bound == [session.session_id]
