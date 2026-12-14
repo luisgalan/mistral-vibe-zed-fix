@@ -64,6 +64,7 @@ from acp.schema import (
     McpServerStdio,
     PromptCapabilities,
     ResumeSessionResponse,
+    SessionAdditionalDirectoriesCapabilities,
     SessionCapabilities,
     SessionCloseCapabilities,
     SessionConfigOptionBoolean,
@@ -766,6 +767,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                     audio=False, embedded_context=True, image=True
                 ),
                 session_capabilities=SessionCapabilities(
+                    additional_directories=SessionAdditionalDirectoriesCapabilities(),
                     close=SessionCloseCapabilities(),
                     delete=SessionDeleteCapabilities(),
                     list=SessionListCapabilities(),

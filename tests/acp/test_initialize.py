@@ -49,3 +49,25 @@ async def test_initialize_advertises_logout() -> None:
 
     wire = response.model_dump(mode="json", by_alias=True, exclude_none=True)
     assert wire["agentCapabilities"]["auth"]["logout"] == {}
+
+
+@pytest.mark.asyncio
+async def test_initialize_advertises_session_additional_directories() -> None:
+    async def context_loader() -> OnboardingContext:
+        return OnboardingContext(
+            provider=ProviderConfig(
+                name="custom",
+                api_base="https://custom.example/v1",
+                api_key_env_var="CUSTOM_API_KEY",
+                backend=Backend.GENERIC,
+            )
+        )
+
+    agent = VibeAcpAgent(onboarding_context_loader=context_loader)
+
+    response = await agent.initialize(protocol_version=PROTOCOL_VERSION)
+
+    wire = response.model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert (
+        wire["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"] == {}
+    )
