@@ -34,7 +34,7 @@
 
     .vibe-r1 { fill: #c5c8c6 }
 .vibe-r2 { fill: #00cdcd }
-.vibe-r3 { fill: #0000ee }
+.vibe-r3 { fill: #7f7f7f }
 .vibe-r4 { fill: #ff8204;font-weight: bold }
 .vibe-r5 { fill: #c5c8c6;font-weight: bold }
 .vibe-r6 { fill: #868887 }

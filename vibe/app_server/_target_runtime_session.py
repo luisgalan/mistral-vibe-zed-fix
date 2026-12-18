@@ -9,7 +9,7 @@ prompt queue: a prompt is started if the Session is idle and refused otherwise.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Never
@@ -19,17 +19,24 @@ from mistralai.vibe.harness.app_server.session.transport import SessionTurnActiv
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     ContentBlockAdapter,
+    HistoryEntry,
+    InputContextMessageHistoryEntry,
     PageRequest,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     ContextMessage,
+    SessionHistoryListParams,
+    SessionHistoryListResponse,
     SessionReadParams as ApiSessionReadParams,
+    SessionTurnsListParams,
+    SessionTurnsListResponse,
     TurnStartParams as ApiTurnStartParams,
     TurnSteerParams as ApiTurnSteerParams,
     TurnSteerResponse as ApiTurnSteerResponse,
 )
 from mistralai_vibe_local_harness.session_protocol import (
     TURN_QUEUE_MAX_ITEMS,
+    PluginInfo,
     SessionReadResult,
     SessionSnapshot,
     TurnEnqueueResponse,
@@ -44,20 +51,23 @@ from mistralai_vibe_local_harness.vibe import (
     MCPRouteSnapshot,
     SessionWorkspace,
 )
+from mistralai_vibe_local_harness.vibe._projection import first_user_message_preview
 from mistralai_vibe_local_harness.vibe._storage import PluginLockV1, SessionPin
 from vibe.app_server._mcp_app_requests import UNAVAILABLE
+from vibe.app_server._message_source import is_user_message
 from vibe.app_server._runtime_host_port import (
     TARGET_RUNTIME_UNSUPPORTED,
     LocalOnlyOperation,
     target_unsupported,
 )
 from vibe.app_server._session_api_commands import api_blocks, refuse_images_not_inline
+from vibe.app_server._session_api_projection import ApiHistoryProjection
 from vibe.app_server._session_api_session import ApiSessionState
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_commands import CommandResult
 from vibe.app_server._session_message import SessionMessageInjectParams
 from vibe.app_server._target_display_content import (
-    invoked_skill_context_message,
+    hidden_target_context_message,
     with_block_meta,
     with_display_content,
 )
@@ -74,11 +84,11 @@ if TYPE_CHECKING:
     from mistralai_vibe_local_harness.session_api.app_server.session.models import (
         McpSourceConfiguration as ApiMcpSource,
         MistralConnectorConfiguration as ApiConnectorConfig,
+        NoticeEvent,
     )
     from mistralai_vibe_local_harness.session_protocol import (
         HostEffectRecord,
         JsonObject,
-        PluginInfo,
         SessionReadParams,
         TurnEnqueueParams,
     )
@@ -107,6 +117,7 @@ if TYPE_CHECKING:
 
 _MOVING: LocalOnlyOperation = "Moving a Session to another folder"
 _EMPTY_QUEUE = TurnQueue(items=[], paused=False, max_items=TURN_QUEUE_MAX_ITEMS)
+_FIRST_TURN_ENTRIES = 8
 
 
 class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
@@ -127,6 +138,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         pins: TargetSessionPins,
         mcp: TargetSessionMCP,
         connectors: TargetSessionConnectors,
+        on_release_plugins: Callable[[], Awaitable[None]] | None = None,
         attachments_root: Path | None = None,
         workspace_roots: tuple[Path, ...] = (),
     ) -> None:
@@ -136,6 +148,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self._widened_roots: tuple[Path, ...] = ()
         self.mcp = mcp
         self.connectors = connectors
+        self._on_release_plugins = on_release_plugins
         self._observations = observations
         self._pins = pins
         self._derived = derived
@@ -145,6 +158,9 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self.check_by_writing: Callable[[SessionConfig], Awaitable[None]] | None = None
         """Writes a configuration's model, which the target refuses when the
         context does not fit it; set by the store once its commands exist."""
+        self.move_provider: Callable[[str], Awaitable[None]] | None = None
+        """Switches the Session's credential to a provider, then saves that
+        provider as the one it runs on; set by the store that holds it."""
         self.write_mcps: (
             Callable[[Mapping[str, ApiMcpSource]], Awaitable[None]] | None
         ) = None
@@ -163,6 +179,10 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self.keep_host_effect: Callable[[JsonObject], Awaitable[None]] | None = None
         """Keeps a transcript row the app server authored, a public entry, and
         shows it; set by the adapter that hosts this Session."""
+        self.publish_host_notice: Callable[[str, str, str | None], None] | None = None
+        """Sends a notice (message, level, code) to the clients as a ``warning``;
+        set by the adapter that hosts this Session."""
+        self.reopen_notices: tuple[NoticeEvent, ...] = ()
         self._on_shutdown = on_shutdown
         self._workspace = SessionWorkspace(cwd=Path(cwd))
         self._start_folder: tuple[Path, str] | None = None
@@ -171,6 +191,8 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self._started_by_session_id = started_by_session_id
         self._ended_left_turn = ended_left_turn
         self._shutdown_done = False
+        self._plugin_lock: PluginLockV1 = PluginLockV1(plugins=[])
+        self.read_plugin_info_fn: Callable[[], Awaitable[PluginInfo]] | None = None
 
     # Reads and Turn state
 
@@ -219,7 +241,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
     @property
     def has_active_work(self) -> bool:
-        return self.active_turn_id is not None
+        return self.active_turn_id is not None or self._transport.processes_run
 
     @property
     def has_subagent_turn_work(self) -> bool:
@@ -237,6 +259,11 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
                 self._workspace.cwd,
                 params.history_limit,
             )
+        )
+
+    async def first_prompt_preview(self) -> str | None:
+        return await read_first_prompt_preview(
+            self._transport, self.session_id, self._workspace.cwd
         )
 
     async def subscribe(self, params: SessionReadParams) -> HarnessSessionSubscription:
@@ -310,7 +337,11 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             try:
                 await self.mcp.aclose()
             finally:
-                await self.connectors.aclose()
+                try:
+                    await self.connectors.aclose()
+                finally:
+                    if self._on_release_plugins is not None:
+                        await self._on_release_plugins()
 
     # Prompt queue
 
@@ -329,7 +360,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             target_unsupported("Queueing context entries")
         context_messages: list[ContextMessage] = []
         for context_entry in params.entries[:-1]:
-            msg = invoked_skill_context_message(context_entry)
+            msg = hidden_target_context_message(context_entry)
             if msg is None:
                 target_unsupported("Queueing context entries")
             refuse_images_not_inline(msg.content)
@@ -452,6 +483,28 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         self._context = context
         self._derived = derivation.session_config
 
+    def entered(
+        self, workspace: SessionWorkspace, *, keep_widened: Callable[[Path], bool]
+    ) -> Callable[[], None]:
+        """Record that the runtime moved it into ``workspace`` during a Turn,
+        as ``enter_worktree`` moves it: the context and configuration it was
+        derived with stay, as on a local Session. Its roots become
+        ``workspace``'s, and it keeps the widened folders ``keep_widened``
+        keeps, so the checkout it left is no root anymore, as on a local
+        Session. Returns what undoes it.
+        """
+        before = (self._workspace, self._workspace_roots, self._widened_roots)
+        self._workspace = workspace
+        self._workspace_roots = workspace.roots
+        self._widened_roots = tuple(
+            root for root in self._widened_roots if keep_widened(root)
+        )
+
+        def undo() -> None:
+            (self._workspace, self._workspace_roots, self._widened_roots) = before
+
+        return undo
+
     def start_in(
         self,
         cwd: str,
@@ -556,6 +609,17 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
 
     async def persist_pin(self, pin: SessionPin, value: str) -> bool:
         return await self._pins.persist(pin, value)
+
+    @property
+    def instructions_agent(self) -> str | None:
+        """The agent the Session's instructions were built for, saved while it
+        runs another one, whose instructions it holds under a key
+        (``SessionApiCommands.write_agent_instructions``); None otherwise.
+        """
+        return self._pins.instructions_agent
+
+    async def persist_instructions_agent(self, agent: str | None) -> None:
+        await self._pins.persist_instructions_agent(agent)
 
     async def save_pins(self, started_on: SessionConfig) -> None:
         """Save the pins picked before the Session started, and each later one.
@@ -746,10 +810,15 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         _mcp_apps_unsupported()
 
     async def read_plugin_info(self) -> PluginInfo:
-        target_unsupported("Plugin information")
+        if self.read_plugin_info_fn is None:
+            return PluginInfo()
+        return await self.read_plugin_info_fn()
 
     async def read_plugin_lock(self) -> PluginLockV1:
-        return PluginLockV1(plugins=[])
+        return self._plugin_lock
+
+    def set_plugin_lock(self, lock: PluginLockV1) -> None:
+        self._plugin_lock = lock
 
     # Config and instructions: the Session keeps the Agent it started with, but
     # for its model, which ``SessionApiCommands`` writes.
@@ -776,12 +845,13 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     ) -> None:
         """Adopt ``config``, whose model settings the target accepted once started.
 
-        Its model is pinned only when the target took it: one of another
-        provider writes nothing, and on a Session saved without its provider
-        record, which keeps the model it runs, a reopen reads that model from
-        the target instead (``TargetRuntimeHost.session_pins``).
+        A model of another provider moved the Session there (``follow_provider``).
+        Its model is pinned only when the target took it: on a Session saved
+        without its provider record, which keeps the model it runs, a reopen
+        reads that model from the target instead (``TargetRuntimeHost.session_pins``).
         """
         self._derived = config
+        await self.follow_provider(config)
         provider = self.provider
         if self._transport.started and provider == config.local.provider:
             await self.pin_model(config)
@@ -790,24 +860,27 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         return None
 
     async def check_config_fits(self, config: SessionConfig) -> None:
-        """Refuse a model of another provider once the Session starts, and a
-        model the conversation does not fit once it has started.
+        """Refuse a model the conversation does not fit once the Session has started.
 
-        The Session keeps the provider, and so the credential, it started with.
         The fit is checked by writing the model (``check_by_writing``): the
         target refuses one the context cannot move to, and leaves the Session
         as it was, so the pick is refused before it is saved, as Core refuses it
-        on a local Session. During a Turn nothing is written: the pick waits
-        for the Turn to end, where a refusal is reported.
+        on a local Session. A model of another provider moves the Session to
+        that provider and its credential (``follow_provider``). During a Turn
+        nothing is written: the pick waits for the Turn to end, where a refusal
+        is reported.
         """
-        provider = self.provider
-        if provider is not None and config.local.provider != provider:
-            raise model_change_refusal(provider, config.local.provider)
         write = self.check_by_writing
-        if write is None or not self._transport.started:
+        if write is None:
+            return
+        if not self._transport.started:
+            # Nothing is written before the start, which writes the pick: this
+            # only refuses a provider it could not move to.
+            await write(config)
             return
         try:
             await write(config)
+            await self.follow_provider(config)
         except HarnessConfigurationRejectedError:
             raise
         except HarnessTurnConflictError:
@@ -820,6 +893,24 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
                 self.session_id,
                 exc_info=True,
             )
+
+    async def follow_provider(self, config: SessionConfig) -> None:
+        """Run on ``config``'s provider, which the target took from a write of
+        its model, or of a move to another folder.
+
+        Called right after the write, before anything else runs: the next model
+        call uses that provider's credential, and a reopen binds it too.
+        """
+        picked = config.local.provider
+        move = self.move_provider
+        if (
+            not self._transport.started
+            or self.provider in {None, picked}
+            or move is None
+        ):
+            return
+        self.provider = picked
+        await move(picked)
 
     async def reconfigure_subagents(
         self, adapter_config: LocalRuntimeAdapterConfig
@@ -895,12 +986,13 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         return CommandResult(response={"entries": [entry]})
 
     async def holds_images(self) -> bool:
+        # Target Sessions emit image-replacement notices from the runtime itself.
         return False
 
     def publish_notice(
         self, message: str, *, level: str = "warning", code: str | None = None
     ) -> None:
-        # Target Sessions have no notice entries yet, so log it.
+        # Logged even when sent: the clients drop it while none is subscribed.
         logger.warning(
             "Notice for target Session %s (%s, %s): %s",
             self.session_id,
@@ -908,6 +1000,10 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             code,
             message,
         )
+        # The target runtime takes no notice from the app server, which sends it
+        # to the clients itself, as the local runtime's notice reaches them.
+        if (publish := self.publish_host_notice) is not None:
+            publish(message, level, code)
 
     async def record_host_effect(self, record: HostEffectRecord) -> None:
         """Keep one terminal effect the app server authored in the transcript.
@@ -957,33 +1053,134 @@ async def read_snapshot(
     )
     state = ApiSessionState(session_id, [cwd], inputs_from_history=True)
     await asyncio.to_thread(state.reset, read, extensions)
+    # Raw entries that show nothing can leave the page without a public entry to
+    # anchor the cursor of the older history on: go on, with pages twice as long
+    # each time, until it holds one.
+    older_limit = 2 * limit
+    seen_cursors: set[str] = set()
+    while (
+        limit
+        and (page := read.state.history) is not None
+        and page.next_cursor is not None
+        and not state.history
+    ):
+        seen_cursors.add(page.next_cursor)
+        older = (
+            await transport.request(
+                "app_server/session/history/list",
+                SessionHistoryListParams(
+                    session_id=session_id,
+                    page=PageRequest(limit=older_limit, cursor=page.next_cursor),
+                ),
+                SessionHistoryListResponse,
+            )
+        ).page
+        if not older.items or older.next_cursor in seen_cursors:
+            break
+        older_limit *= 2
+        page = page.model_copy(
+            update={
+                "items": [*page.items, *older.items],
+                "next_cursor": older.next_cursor,
+            }
+        )
+        read = read.model_copy(
+            update={"state": read.state.model_copy(update={"history": page})}
+        )
+        await asyncio.to_thread(state.reset, read, extensions)
     runtime = state.runtime_state()
-    entries = [
-        entry.model_dump(mode="json", by_alias=True)
-        for entry in (state.history[-limit:] if limit else [])
-    ]
-    runtime = runtime.model_copy(
-        update={"history": runtime.history.model_copy(update={"entries": entries})}
+    shown = state.history[-limit:] if limit else []
+    entries = [entry.model_dump(mode="json", by_alias=True) for entry in shown]
+    history = runtime.history.model_copy(update={"entries": entries})
+    # A tool's call and result are two raw entries and one public one, so the
+    # page can show fewer than ``limit`` entries while older ones exist, and the
+    # walk above can show more. The caller's probe entry, which says so when
+    # the window is full, may be missing: the oldest entry returned marks that
+    # older history may exist (older raw entries that show nothing would leave
+    # it empty) (the caller reads the flag; the public cursor is that
+    # entry's id). A caller that probes gets its own mark from the probe entry.
+    older_exists = len(state.history) > len(shown) or (
+        read.state.history is not None and read.state.history.next_cursor is not None
     )
+    if shown and older_exists:
+        history = history.model_copy(
+            update={"cursor": history.cursor.model_copy(update={"before": shown[0].id})}
+        )
+    runtime = runtime.model_copy(update={"history": history})
     return SessionSnapshot(state=runtime, history_limit=limit, watermark=0)
 
 
-def model_change_refusal(
-    provider: str | None, picked: str
-) -> HarnessConfigurationRejectedError:
-    """Why a started Session cannot take a model of provider ``picked``.
+async def read_first_prompt_preview(
+    transport: TargetSessionApiTransport, session_id: str, cwd: Path
+) -> str | None:
+    """The preview of the first user message with text of the Session's first
+    Turn; ``None`` while it has none.
 
-    ``provider`` is the one it started on; None for a Session saved without
-    its provider record, which keeps the model it runs.
+    The oldest entries of a history may be context entries no Turn owns, as many
+    as a Session's plugins and skills leave, so the first Turn's own entries are
+    read instead, the first few of them.
     """
-    if provider is None:
-        return HarnessConfigurationRejectedError(
-            "This Session was saved without the provider it runs on, so its"
-            " model cannot change: start a new Session to use another model"
+    turns = await transport.request(
+        "app_server/session/turns/list",
+        SessionTurnsListParams(
+            session_id=session_id, page=PageRequest(limit=1, direction="forward")
+        ),
+        SessionTurnsListResponse,
+    )
+    if not turns.page.items:
+        return None
+    turn_id = turns.page.items[0].id
+    cursor: str | None = None
+    for _ in range(_FIRST_TURN_ENTRIES):
+        # One entry a request: a Turn's later entries can hold tool outputs of
+        # megabytes, which the first prompt never needs.
+        listed = await transport.request(
+            "app_server/session/history/list",
+            SessionHistoryListParams(
+                session_id=session_id,
+                turn_id=turn_id,
+                page=PageRequest(limit=1, direction="forward", cursor=cursor),
+            ),
+            SessionHistoryListResponse,
         )
+        if preview := _first_prompt_of(listed.page.items, session_id, cwd):
+            return preview
+        cursor = listed.page.next_cursor
+        if cursor is None:
+            return None
+    return None
+
+
+def _first_prompt_of(
+    entries: Sequence[HistoryEntry], session_id: str, cwd: Path
+) -> str | None:
+    # A user message can come only from these entries, and projecting a tool
+    # entry counts it in the tool presentation telemetry. Context entries stay
+    # because the projection resolves a message's input from them.
+    messages = [
+        entry
+        for entry in entries
+        if is_user_message(entry) or isinstance(entry, InputContextMessageHistoryEntry)
+    ]
+    projection = ApiHistoryProjection(session_id, [cwd], inputs_from_history=True)
+    rows = projection.reset(messages)
+    return (
+        first_user_message_preview([
+            row.model_dump(mode="json", by_alias=True)
+            for row in rows
+            if getattr(row, "role", None) == "user"
+        ])
+        or None
+    )
+
+
+def model_change_refusal() -> HarnessConfigurationRejectedError:
+    """Why a Session saved without its provider record, which keeps the model
+    it runs, cannot take another model.
+    """
     return HarnessConfigurationRejectedError(
-        f"This Session runs on provider '{provider}' and cannot switch to a model"
-        f" of provider '{picked}': start a new Session to use it"
+        "This Session was saved without the provider it runs on, so its"
+        " model cannot change: start a new Session to use another model"
     )
 
 
@@ -1008,4 +1205,9 @@ def _context_message_entry(
     return entry.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-__all__ = ["TargetRuntimeSession", "model_change_refusal", "read_snapshot"]
+__all__ = [
+    "TargetRuntimeSession",
+    "model_change_refusal",
+    "read_first_prompt_preview",
+    "read_snapshot",
+]

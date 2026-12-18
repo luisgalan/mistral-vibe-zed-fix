@@ -3,9 +3,9 @@
 Command, background process and fork refusals become the local runtime's
 errors, whole-Session refusals become client errors, and unresumable stream cursors
 become ``SessionEventGapError``.
-Other errors, including an unknown callback ID (untyped on the target), stay
-internal errors. Imported only for target Sessions: not every accepted Harness
-release has these classes.
+Other errors stay internal errors; an unknown callback ID becomes
+``callback_not_found``. Imported only for target Sessions: not every accepted
+Harness release has these classes.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, contextmanager
 
 from mistralai.vibe.harness.app_server.session.local_record import (
     LocalSessionEventCursorError,
+    LocalSessionProcedureError,
 )
 from mistralai.vibe.harness.app_server.session.transport import (
     SessionBackgroundProcessError,
@@ -25,6 +26,7 @@ from mistralai.vibe.harness.app_server.session.transport import (
     SessionConfigRejectedError,
     SessionForkRejectedError,
     SessionIdempotencyConflictError,
+    SessionInstructionsRejectedError,
     SessionRewindPendingError,
     SessionRewindRejectedError,
     SessionTerminatedError,
@@ -97,7 +99,7 @@ async def target_refusals(
         raise HarnessSessionError("callback_rejected", str(exc)) from exc
     except SessionCallbackSettledError as exc:
         raise HarnessSessionError("callback_closed", str(exc)) from exc
-    except SessionConfigRejectedError as exc:
+    except (SessionConfigRejectedError, SessionInstructionsRejectedError) as exc:
         raise HarnessConfigurationRejectedError(str(exc)) from exc
     except SessionCompactionFailedError as exc:
         raise HarnessContextCompactionError(
@@ -120,6 +122,17 @@ async def target_refusals(
         ) from exc
     except SessionControlPlaneError as exc:
         raise _session_refusal(exc, session_id) from exc
+    except LocalSessionProcedureError as exc:
+        if _is_unknown_callback_error(exc):
+            raise HarnessSessionError("callback_not_found", str(exc)) from exc
+        raise
+
+
+def _is_unknown_callback_error(exc: LocalSessionProcedureError) -> bool:
+    return str(exc).startswith((
+        "Unknown local Session callback ",
+        "Local Session callback ids are UUIDs,",
+    ))
 
 
 @contextmanager
@@ -249,8 +262,9 @@ async def target_stream_gaps() -> AsyncIterator[None]:
     """Raise a target Session's "cannot resume after this cursor" as
     ``SessionEventGapError``.
 
-    The target refuses an event cursor it did not give, or one from before the
-    Session last reopened, with ``LocalSessionEventCursorError`` or a subclass.
+    The target refuses an event cursor it did not give, or one older than the
+    events it keeps (a reopen keeps the events the Session saved), with
+    ``LocalSessionEventCursorError`` or a subclass.
     Either way the reader reads the Session again and follows the new bookmark.
     """
     try:

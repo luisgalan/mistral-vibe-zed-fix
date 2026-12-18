@@ -13,6 +13,9 @@ pub const HELLO_VERSION: u32 = 1;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest answer line read: a `status` lists every open session.
 const MAX_ANSWER_BYTES: u64 = 8 * 1024 * 1024;
+/// The hello error of a server with too many peers to check at once. It says nothing about the
+/// peer: the same hello may get through a moment later.
+pub const OVERLOADED: &str = "overloaded";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,7 +76,7 @@ pub struct SharedSession {
 pub struct HelloAnswer {
     pub vibe_hello: u32,
     pub ok: bool,
-    /// `bad_hello`, `build_mismatch`, `not_allowed`, `busy`, or a later one.
+    /// `bad_hello`, `build_mismatch`, `not_allowed`, `overloaded`, `busy`, or a later one.
     #[serde(default)]
     pub error: Option<String>,
     /// Why `not_allowed`.
@@ -103,7 +106,12 @@ pub enum HelloFailure {
     Io(std::io::Error),
     /// The endpoint is served by another user's process.
     OtherUser(u32),
+    /// Windows: the pipe's server is not the published one, or runs as another user.
+    NotOurServer(String),
     TimedOut,
+    /// Windows: every instance of the pipe stayed busy for the whole wait, so no connection was
+    /// made: a draining server whose connected clients keep the name alive, or a stuck one.
+    Busy,
     /// The server closed the connection without answering.
     Closed,
     Invalid(String),
@@ -114,7 +122,12 @@ impl std::fmt::Display for HelloFailure {
         match self {
             Self::Io(error) => write!(f, "{error}"),
             Self::OtherUser(uid) => write!(f, "the endpoint belongs to uid {uid}"),
+            Self::NotOurServer(problem) => write!(f, "{problem}"),
             Self::TimedOut => write!(f, "no answer within {}s", HELLO_TIMEOUT.as_secs()),
+            Self::Busy => write!(
+                f,
+                "every instance of its pipe stayed busy: it takes no connection"
+            ),
             Self::Closed => write!(f, "closed without answering"),
             Self::Invalid(why) => write!(f, "an answer that is not hello v1: {why}"),
         }

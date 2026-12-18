@@ -32,6 +32,8 @@ from vibe.app_server.protocol import (
     SessionReadParams,
     SessionReadResponse,
     SessionResumeParams,
+    SessionRewindSummarizeParams,
+    SessionRewindSummarizeResponse,
     SessionStartParams,
     SessionStartResponse,
     SessionStopParams,
@@ -619,6 +621,169 @@ async def test_a_target_open_waits_out_a_maintenance_pass(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "params", "left_meanwhile"),
+    [
+        ("session/rename", {"title": "Renamed while closed"}, False),
+        ("session/archive", {"archived": True}, False),
+        # Still held here when the rename starts, gone once it locks it.
+        ("session/rename", {"title": "Renamed while closed"}, True),
+    ],
+)
+async def test_a_target_open_elsewhere_waits_out_a_closed_rename_or_archive(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    params: dict[str, object],
+    left_meanwhile: bool,
+) -> None:
+    """A resume in another process while a closed rename or archive holds the
+    Session waits for it and opens, rather than being refused as busy.
+    """
+    _, sessions_dir, workdir, _ = target_env
+
+    async with _open_channel(process_services) as (client, _):
+        started = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        sid = started.state.session.id
+        await _run_turn(client, sid, "hello")
+        await client.request("session/stop", SessionStopParams(session_id=sid))
+
+    # The change holds the Session's lock, writing its catalog, until let go.
+    holding, let_go = asyncio.Event(), asyncio.Event()
+    record_type = _target_session_store.LocalSessionRecord
+    write = record_type.request
+
+    async def held_write(record: Any, procedure: str, *args: Any) -> Any:
+        result = await write(record, procedure, *args)
+        if procedure in {"app_server/catalog/rename", "app_server/catalog/archive"}:
+            holding.set()
+            await let_go.wait()
+        return result
+
+    monkeypatch.setattr(record_type, "request", held_write)
+    if left_meanwhile:
+        store = process_services.target_runtimes.for_storage_root(str(sessions_dir))
+        assert store._store is not None
+        manager = store._store._manager
+        listed = manager.listed_session_ids
+        checks = iter([{sid}])
+        monkeypatch.setattr(
+            manager, "listed_session_ids", lambda: next(checks, None) or listed()
+        )
+    other_services = ProcessServices.create()
+    try:
+        async with (
+            _open_channel(process_services) as (changer, _),
+            _open_channel(other_services) as (resumer, _),
+        ):
+            change = asyncio.create_task(
+                changer.request(method, {"sessionId": sid, **params})
+            )
+            await holding.wait()
+            resume = asyncio.create_task(
+                resumer.request(
+                    "session/resume",
+                    SessionResumeParams(
+                        session_id=sid, agent_config=AgentConfig(cwd=str(workdir))
+                    ),
+                )
+            )
+            await asyncio.sleep(0.5)
+            resumed_early = resume.done()
+            let_go.set()
+            await change
+            resumed = await resume
+    finally:
+        await other_services.close()
+
+    assert not resumed_early
+    assert resumed["state"]["session"]["id"] == sid
+    if method == "session/rename":
+        assert resumed["state"]["session"]["title"] == "Renamed while closed"
+
+
+@pytest.mark.asyncio
+async def test_a_rename_of_an_open_target_session_does_not_wait_for_maintenance(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """Renaming a Session open here binds nothing, so a maintenance pass in
+    another process does not hold it up.
+    """
+    _, sessions_dir, workdir, _ = target_env
+
+    async with _open_channel(process_services) as (client, _):
+        started = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        sid = started.state.session.id
+        await _run_turn(client, sid, "hello")
+        maintenance = SessionLease(sessions_dir, "process-output-cleanup").acquire()
+        try:
+            async with asyncio.timeout(5):
+                renamed = await client.request(
+                    "session/rename", {"sessionId": sid, "title": "Renamed while open"}
+                )
+        finally:
+            maintenance.release()
+
+    assert renamed["title"] == "Renamed while open"
+
+
+@pytest.mark.asyncio
+async def test_a_closed_rename_waits_out_another_closed_change(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A closed rename waits for the maintenance lease that another process's
+    closed rename or archive, of any Session, holds, however long it takes,
+    rather than being refused busy: it holds nothing while it waits.
+    """
+    _, sessions_dir, workdir, _ = target_env
+    monkeypatch.setattr(_target_session_store, "_MAINTENANCE_WAIT_SECONDS", 0.2)
+
+    async with _open_channel(process_services) as (client, _):
+        started = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        sid = started.state.session.id
+        await _run_turn(client, sid, "hello")
+        await client.request("session/stop", SessionStopParams(session_id=sid))
+
+    other_change = SessionLease(sessions_dir, "process-output-cleanup").acquire()
+    try:
+        async with _open_channel(process_services) as (client, _):
+            rename = asyncio.create_task(
+                client.request(
+                    "session/rename", {"sessionId": sid, "title": "Renamed after"}
+                )
+            )
+            await asyncio.sleep(0.5)
+            waited = not rename.done()
+            other_change.release()
+            async with asyncio.timeout(10):
+                renamed = await rename
+    finally:
+        other_change.release()
+
+    assert waited
+    assert renamed["title"] == "Renamed after"
+
+
+@pytest.mark.asyncio
 async def test_a_target_open_stops_waiting_for_a_maintenance_pass_that_does_not_end(
     target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
     process_services: ProcessServices,
@@ -726,15 +891,16 @@ async def test_target_session_skips_local_only_context_discovery_on_start_and_re
     process_services: ProcessServices,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Target sessions skip local-only plugin discovery."""
+    """Target sessions build target-runtime context on start and resume."""
     vibe_home, sessions_dir, workdir, server = target_env
-    calls: list[str] = []
+    seen_runtime_types: list[str | None] = []
+    original_build = HarnessProcess.build_unified_session_context
 
-    async def fail_plugins(*_args: Any, **_kwargs: Any) -> Any:
-        calls.append("plugins")
-        raise AssertionError("target session should not build plugins")
+    async def spy_build(self: HarnessProcess, *args: Any, **kwargs: Any) -> Any:
+        seen_runtime_types.append(kwargs.get("runtime_type"))
+        return await original_build(self, *args, **kwargs)
 
-    monkeypatch.setattr(HarnessProcess, "_build_plugins", fail_plugins)
+    monkeypatch.setattr(HarnessProcess, "build_unified_session_context", spy_build)
 
     async with _open_channel(process_services) as (client, _):
         started = SessionStartResponse.model_validate(
@@ -747,13 +913,15 @@ async def test_target_session_skips_local_only_context_discovery_on_start_and_re
         await _run_turn(client, sid, "start turn")
 
     # Turn the opt-in flag OFF: resuming the saved target session must STILL
-    # route to target (ADR 0020) and skip local-only context building!
+    # route to target (ADR 0020) and build target-runtime context.
     _write_config(vibe_home, sessions_dir, port=server.port, target_runtime=False)
     async with _open_channel(process_services) as (client, _):
         await client.request("session/resume", SessionResumeParams(session_id=sid))
         await _run_turn(client, sid, "resume turn")
 
-    assert calls == []
+    assert seen_runtime_types
+    assert "local" not in seen_runtime_types
+    assert seen_runtime_types[-1] == "target"
 
 
 @pytest.mark.asyncio
@@ -1174,7 +1342,7 @@ async def test_continue_target_session_skips_local_only_context_discovery(
     process_services: ProcessServices,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """session/continue on a saved target session skips local-only plugin/MCP discovery."""
+    """session/continue on a saved target session builds target-runtime context."""
     _, _, workdir, _ = target_env
 
     async with _open_channel(process_services) as (client, _):
@@ -1187,10 +1355,14 @@ async def test_continue_target_session_skips_local_only_context_discovery(
         sid = started.state.session.id
         await _run_turn(client, sid, "seed for continue")
 
-    async def fail_plugins(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("target continue should not build plugins")
+    seen_runtime_types: list[str | None] = []
+    original_build = HarnessProcess.build_unified_session_context
 
-    monkeypatch.setattr(HarnessProcess, "_build_plugins", fail_plugins)
+    async def spy_build(self: HarnessProcess, *args: Any, **kwargs: Any) -> Any:
+        seen_runtime_types.append(kwargs.get("runtime_type"))
+        return await original_build(self, *args, **kwargs)
+
+    monkeypatch.setattr(HarnessProcess, "build_unified_session_context", spy_build)
     from vibe.app_server import _unified_harness_backend_adapter as adapter_mod
 
     async def pick_target(*_args: Any, **_kwargs: Any) -> str:
@@ -1205,6 +1377,9 @@ async def test_continue_target_session_skips_local_only_context_discovery(
         )
         assert continued["state"]["session"]["id"] == sid
         await _run_turn(client, sid, "after continue")
+
+    assert seen_runtime_types
+    assert all(rt == "target" for rt in seen_runtime_types)
 
 
 @pytest.mark.asyncio
@@ -2422,7 +2597,7 @@ async def test_cold_target_resume_avoids_duplicate_snapshot_pins_and_session_rea
     evict_target_pins_cache(sessions_dir / "unified" / sid)
 
     snapshot_loads = 0
-    real_load_snapshot = _target_session_store.load_saved_snapshot
+    real_load_snapshot = _target_session_store.load_reopen_snapshot
 
     async def counted_load_snapshot(journal: Path, session_id: str) -> Any:
         nonlocal snapshot_loads
@@ -2462,7 +2637,7 @@ async def test_cold_target_resume_avoids_duplicate_snapshot_pins_and_session_rea
         return await real_request(self, method, *args, **kwargs)
 
     monkeypatch.setattr(
-        _target_session_store, "load_saved_snapshot", counted_load_snapshot
+        _target_session_store, "load_reopen_snapshot", counted_load_snapshot
     )
     monkeypatch.setattr(Path, "read_text", counted_read_text)
     monkeypatch.setattr(host._store, "_open_locked", tracked_open_locked)
@@ -2479,3 +2654,93 @@ async def test_cold_target_resume_avoids_duplicate_snapshot_pins_and_session_rea
     assert snapshot_loads == 1
     assert pins_reads == 1
     assert open_read_rpcs == 0
+
+
+@pytest.mark.asyncio
+async def test_a_target_session_summarizes_from_a_message_and_goes_on_from_the_summary(
+    target_env: tuple[Path, Path, Path, _FakeOpenAIServer],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A target Session that ran two Turns, with a model that answers "answer" to a Turn
+        and "the summary" to the summarizer.
+    *Do*: Summarize from its second question, then run a third Turn.
+    *Assert*: The summary is made and answered (not refused as a conversation that changed while
+        it ran), the Session's history keeps the first question and a summary checkpoint in
+        place of the second question, and the third Turn's request carries the first question,
+        the summary and the third question but no longer the second question.
+    """
+    _, _, workdir, server = target_env
+    server.responder = lambda request: (
+        (
+            "the summary"
+            if "summarizer" in json.dumps(request.body["messages"][0])
+            else "answer"
+        ),
+        20,
+        10,
+    )
+
+    async def history(client: AppServerClient, session_id: str) -> list[Any]:
+        read = SessionReadResponse.model_validate(
+            await client.request(
+                "session/read", SessionReadParams(session_id=session_id)
+            )
+        )
+        assert read.state.history is not None
+        return list(read.state.history)
+
+    def user_texts(entries: list[Any]) -> list[str]:
+        return [
+            getattr(block, "text", "")
+            for entry in entries
+            if entry.type == "message" and entry.role == "user"
+            for block in entry.content
+        ]
+
+    async with _open_channel(process_services) as (client, _proc):
+        start = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workdir))),
+            )
+        )
+        session_id = start.state.session.id
+        await _run_turn(client, session_id, "first question")
+        await _run_turn(client, session_id, "second question")
+        before = await history(client, session_id)
+        second = next(
+            entry
+            for entry in before
+            if entry.type == "message"
+            and entry.role == "user"
+            and "second question" in user_texts([entry])
+        )
+
+        # Do
+        summary = SessionRewindSummarizeResponse.model_validate(
+            await client.request(
+                "session/rewind/summarize",
+                SessionRewindSummarizeParams(
+                    session_id=session_id, entry_id=second.id, scope="from_here"
+                ),
+            )
+        )
+        after = await history(client, session_id)
+        server.requests.clear()
+        await _run_turn(client, session_id, "third question")
+
+    # Assert
+    assert summary.summary == "the summary"
+    assert "second question" in user_texts(before)
+    assert "first question" in user_texts(after)
+    assert "second question" not in user_texts(after)
+    assert any(entry.type == "checkpoint" for entry in after)
+    sent = json.dumps([
+        request.body["messages"]
+        for request in server.requests
+        if request.path.endswith("/chat/completions")
+    ])
+    assert "first question" in sent
+    assert "third question" in sent
+    assert "second question" not in sent
+    assert "the summary" in sent

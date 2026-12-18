@@ -40,6 +40,9 @@ from mistralai_vibe_local_harness.vibe._mcp_naming import (
     mcp_tool_config_name,
 )
 from mistralai_vibe_local_harness.vibe._mcp_runtime import MCPRuntime
+from mistralai_vibe_local_harness.vibe._provided_tool_actions import (
+    format_before_call_failure,
+)
 
 if TYPE_CHECKING:
     from mistralai.vibe.harness.app_server.session import (
@@ -90,10 +93,12 @@ class TargetSessionMCP(McpCapabilityHost):
                 enable_system_trust_store=context.mcp_enable_system_trust_store,
                 client_certificate=context.mcp_client_certificate,
                 user_agent=context.mcp_user_agent,
+                client_info=context.mcp_client_info,
                 http_transport_pool=context.http_transport_pool,
             ),
             authorization_provider=authorization,
             stdio_pool=stdio_pool() if callable(stdio_pool) else stdio_pool,
+            stdio_client_info=context.mcp_client_info,
             event_sink=self._on_runtime_event,
             principal_scope=context.mcp_principal_scope,
             discovery_flights=context.mcp_discovery_flights,
@@ -142,7 +147,7 @@ class TargetSessionMCP(McpCapabilityHost):
                 tool_timeout_seconds=s.tool_timeout_s,
             )
             for s in self._catalog.servers
-            if not s.disabled
+            if not s.disabled and not self._needs_sign_in(s.name)
         }
 
     def sources(self) -> dict[str, AgentMcpSource]:
@@ -209,7 +214,10 @@ class TargetSessionMCP(McpCapabilityHost):
         if state is None:
             raise McpSourceUnavailableError(f"MCP server {name!r} is not configured")
         if state.status == "needs_auth":
-            raise McpOAuthRequiredError(f"MCP server {name!r} needs sign-in")
+            # As on a local Session, a server waiting for sign-in offers no
+            # tools and tells the model nothing; the client gets the sign-in
+            # prompt. The next write of the sources leaves it out (_sources).
+            return McpToolCatalog()
         if state.status not in {"connected", "enabled"}:
             raise McpSourceUnavailableError(
                 f"MCP server {name!r} is unavailable ({state.error or state.status})"
@@ -264,7 +272,7 @@ class TargetSessionMCP(McpCapabilityHost):
         except MCPRuntimeFailure as exc:
             if exc.code == "mcp_authorization_required":
                 raise McpOAuthRequiredError(str(exc)) from exc
-            raise McpSourceUnavailableError(str(exc)) from exc
+            raise McpSourceUnavailableError(format_before_call_failure(exc)) from exc
         return to_mcp_tool_call_result(result)
 
     async def aclose(self) -> None:
@@ -272,6 +280,12 @@ class TargetSessionMCP(McpCapabilityHost):
 
     def _state(self, name: str) -> MCPSourceState | None:
         return next((s for s in self._runtime.snapshot.sources if s.name == name), None)
+
+    def _needs_sign_in(self, name: str) -> bool:
+        # Left out of the sources, as a disabled server is: a source listed
+        # with no tools after a notice would read as recovered to the runtime.
+        state = self._state(name)
+        return state is not None and state.status == "needs_auth"
 
     async def _discover(self) -> None:
         async with self._lock:

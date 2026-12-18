@@ -1,6 +1,6 @@
 //! What `vibe status` and `vibe stop` print about a shared app server and its sessions.
 
-use super::hello::{HelloAnswer, HelloFailure, SharedSession};
+use super::hello::{HelloAnswer, HelloFailure, SharedSession, OVERLOADED};
 use super::registry::{SharedServerEntry, Unreadable};
 
 /// `Shared app server <build> (pid N)`.
@@ -66,6 +66,11 @@ pub fn refusal(answer: &HelloAnswer) -> String {
     }
 }
 
+/// Whether the server was too busy to check this CLI: not a refusal of it.
+pub fn too_busy(answer: &HelloAnswer) -> bool {
+    !answer.ok && answer.error.as_deref() == Some(OVERLOADED)
+}
+
 /// A server whose process is alive but that gave no answer.
 pub fn not_answering(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
     format!("{} is not answering ({failure}).", server_name(entry))
@@ -75,23 +80,51 @@ pub fn not_answering(entry: &SharedServerEntry, failure: &HelloFailure) -> Strin
 /// can end it: it signals no process of another user.
 pub fn unanswered_status(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
     let hint = match failure {
-        HelloFailure::OtherUser(_) => "It runs as another user: `vibe stop` does not end it.",
-        _ => "Run `vibe stop --force` to end it.",
+        HelloFailure::OtherUser(_) => {
+            "It runs as another user: `vibe stop` does not end it.".into()
+        }
+        HelloFailure::NotOurServer(_) => {
+            "It is not this user's server: `vibe stop` does not end it.".into()
+        }
+        _ => "Run `vibe stop --force` to end it.".to_owned(),
     };
     format!("{} {hint}", not_answering(entry, failure))
 }
 
-/// Whether `failure` means the server's socket is gone or closed while its lock is held: a
-/// server starting, or draining after it stopped taking connections.
-pub fn endpoint_closed(failure: &HelloFailure) -> bool {
-    matches!(failure, HelloFailure::Io(error) if matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-    ))
+/// What `vibe status` says of a server it could not ask: one whose socket is gone or closed is
+/// starting or stopping; any other, a busy Windows pipe included, is not answering, with how to
+/// end it.
+pub fn status_failure_line(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
+    if endpoint_closed(failure) && !matches!(failure, HelloFailure::Busy) {
+        return not_taking_connections(entry, failure);
+    }
+    unanswered_status(entry, failure)
 }
 
-/// A server whose socket is gone or closed.
-pub fn not_taking_connections(entry: &SharedServerEntry) -> String {
+/// How to end a server's process.
+pub const FORCE_HINT: &str = "`vibe stop --force` ends its process.";
+
+/// Whether `failure` means the server's socket is gone or closed while its lock is held: a
+/// server starting, or draining after it stopped taking connections (on Windows, a pipe whose
+/// instances all stay busy, held by its connected clients).
+pub fn endpoint_closed(failure: &HelloFailure) -> bool {
+    match failure {
+        HelloFailure::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ),
+        HelloFailure::Busy => true,
+        _ => false,
+    }
+}
+
+/// A server whose socket is gone or closed: it is starting or stopping. On Windows, a pipe
+/// whose instances all stayed busy may also be a stuck server's (one hello took its last
+/// instance), so that one reads as not answering.
+pub fn not_taking_connections(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
+    if matches!(failure, HelloFailure::Busy) {
+        return not_answering(entry, failure);
+    }
     format!(
         "{} is not taking connections: it is starting or stopping.",
         server_name(entry)

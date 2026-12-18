@@ -46,12 +46,13 @@ EAGER_IMPORT_DELAY_S = 5.0
 EAGER_IMPORTS: tuple[str, ...] = (
     "charset_normalizer",
     "croniter",
+    "cryptography.exceptions",
+    "cryptography.hazmat.primitives.ciphers.aead",
     "dateutil.tz",
     "dotenv",
     "git",
     "git.exc",
     "git.refs.symbolic",
-    "httpx2",
     "jsonschema",
     "jsonschema.exceptions",
     "keyring.errors",
@@ -65,6 +66,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "mistralai.client.errors",
     "mistralai.client.models",
     "mistralai.extra.observability",
+    "mistralai.vibe.harness._project_instructions",
     "mistralai_vibe_local_harness",
     "mistralai_vibe_local_harness.protocol",
     "mistralai_vibe_local_harness.session_api.app_server.session.models",
@@ -113,6 +115,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "tomlkit.items",
     "vibe",
     "vibe._experimental_harness",
+    "vibe._thread_stack",
     "vibe.app_server._agent_socket",
     "vibe.app_server._agents_md_hooks",
     "vibe.app_server._cached_layers",
@@ -130,6 +133,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "vibe.app_server._platform_credential_lenders",
     "vibe.app_server._platform_credentials",
     "vibe.app_server._plugin_mcp",
+    "vibe.app_server._plugin_mention",
     "vibe.app_server._plugins",
     "vibe.app_server._process_services",
     "vibe.app_server._projection",
@@ -144,7 +148,9 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "vibe.app_server._session_api_path",
     "vibe.app_server._session_api_projection",
     "vibe.app_server._session_backend_port",
+    "vibe.app_server._session_compat",
     "vibe.app_server._session_config_cache",
+    "vibe.app_server._shared_restart",
     "vibe.app_server._shared_server",
     "vibe.app_server._shared_serving",
     "vibe.app_server._skill_invocation",
@@ -182,6 +188,8 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "vibe.core.auth._mcp_oauth_provider",
     "vibe.core.build_id",
     "vibe.core.config._defaults",
+    "vibe.core.config._external_monitoring",
+    "vibe.core.config._migration",
     "vibe.core.config._self_hosted",
     "vibe.core.config._setting_keys",
     "vibe.core.config.default_orchestrator",
@@ -231,6 +239,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "vibe.setup.auth._oidc_otel",
     "vibe.setup.auth._oidc_runtime",
     "vibe.setup.auth._oidc_service",
+    "vibe.setup.auth._oidc_tenant",
     "vibe.setup.auth.api_key_persistence",
     "vibe.setup.auth.auth_state",
     "vibe.setup.auth.onboarding_context",
@@ -242,6 +251,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "vibe.utils.http",
     "vibe.utils.io",
     "vibe.utils.keyring",
+    "vibe.utils.keyring_reads",
     "vibe.utils.session_environment",
     "vibe.utils.tool_presentation",
 )
@@ -276,6 +286,8 @@ PLATFORM_EAGER_IMPORTS: Mapping[str, tuple[str, ...]] = {
 _TARGET_RUNTIME = (
     "Only target runtime Sessions import it (experimental_target_runtime, off"
     " by default), and it loads that runtime's SDK: about 45 MB and 1 s more."
+    " A process that expects target Sessions loads it before it serves"
+    " (_target_preload)."
 )
 
 NOT_EAGER: Mapping[str, str] = {

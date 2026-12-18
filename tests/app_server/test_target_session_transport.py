@@ -13,6 +13,8 @@ import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     AgentConfig,
+    BackgroundProcess,
+    BackgroundProcessesUpdatedEvent,
     Event,
     MessageHistoryEntry,
     Page,
@@ -26,7 +28,10 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
     ConfigReadResponse,
     ConfigWriteResponse,
+    ContextMessage,
     EventsReadParams,
+    MessageSendParams,
+    MessageSendResponse,
     SessionReadParams,
     SessionReadResponse,
     TurnStartParams,
@@ -395,6 +400,8 @@ class _LateReadAttachment:
     async def request(self, method: str, params: Any, result: object) -> _Dumped:
         if method == "app_server/session/turn/start":
             return _Dumped(TurnStartResponse(turn=TURN, last_event_id="event-2"))
+        if method == "app_server/session/message/send":
+            return _Dumped(MessageSendResponse(turn_id="turn-2", steered=True))
         await self.release.wait()
         state = SessionState(
             session=Session(
@@ -802,3 +809,177 @@ async def test_a_later_read_clears_a_followed_subagents_turn_a_late_read_left() 
     # Assert
     assert left
     assert cleared
+
+
+class _MessageAttachment:
+    def __init__(self, *, steered: bool = False) -> None:
+        self.sent: list[str] = []
+        self.steered = steered
+
+    async def request(self, method: str, params: object, result: object) -> _Dumped:
+        self.sent.append(method)
+        if method == "app_server/session/message/send":
+            return _Dumped(MessageSendResponse(turn_id="turn-2", steered=self.steered))
+        return _Dumped(TurnStartResponse(turn=TURN, last_event_id="event-1"))
+
+
+def _context_only() -> MessageSendParams:
+    return MessageSendParams(
+        session_id=SESSION_ID,
+        context_messages=[ContextMessage(content=[TextContentBlock(text="event")])],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_context_only_turn_start_is_refused_while_its_own_turn_runs() -> None:
+    """The Session API would steer the context into the running Turn: the first
+    start records its Turn before the admission is released.
+    """
+    # Prepare
+    attachment = _MessageAttachment()
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, attachment), SESSION_ID, start=None
+    )
+    idle = await transport.send_context_turn(_context_only())
+    attachment.sent.clear()
+
+    # Do
+    with pytest.raises(_transport.SessionTurnActiveError) as refused:
+        await transport.send_context_turn(_context_only())
+
+    # Assert
+    assert idle.turn_id == "turn-2"
+    assert refused.value.active_turn_id == "turn-2"
+    assert attachment.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_context_that_joined_a_turn_the_transport_had_not_seen_is_refused() -> (
+    None
+):
+    """The Session API steered it: no Turn started, and the next start is refused."""
+    # Prepare
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, _MessageAttachment(steered=True)), SESSION_ID, start=None
+    )
+
+    # Do
+    with pytest.raises(_transport.SessionTurnActiveError) as first:
+        await transport.send_context_turn(_context_only())
+    with pytest.raises(_transport.SessionTurnActiveError) as second:
+        await transport.send_context_turn(_context_only())
+
+    # Assert
+    assert first.value.active_turn_id == "turn-2"
+    assert second.value.active_turn_id == "turn-2"
+
+
+@pytest.mark.asyncio
+async def test_a_read_sent_before_a_steered_context_does_not_clear_its_turn() -> None:
+    """The Turn the context joined is known from then on, whatever an older
+    read says.
+    """
+    # Prepare
+    attachment = _LateReadAttachment()
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, attachment), SESSION_ID, start=None
+    )
+    read = asyncio.create_task(
+        transport.request(
+            "app_server/session/read",
+            SessionReadParams(session_id=SESSION_ID),
+            SessionReadResponse,
+        )
+    )
+    await asyncio.sleep(0)
+
+    # Do
+    with pytest.raises(_transport.SessionTurnActiveError):
+        await transport.send_context_turn(_context_only())
+    attachment.release.set()
+    await read
+
+    # Assert
+    assert transport.active_turn_id == "turn-2"
+
+
+def _processes_updated(status: str) -> Event:
+    return Event(
+        event_id=f"processes-{status}",
+        emitted_at=1,
+        session_id=SESSION_ID,
+        root_session_id=SESSION_ID,
+        payload=BackgroundProcessesUpdatedEvent(
+            processes=[
+                BackgroundProcess(
+                    process_id="p1",
+                    command="sleep 20 && false",
+                    status=cast(Any, status),
+                    exit_code=1 if status == "failed" else None,
+                    started_at=1,
+                )
+            ]
+        ),
+    )
+
+
+def _target_runtime_session(transport: Any) -> Any:
+    from vibe.app_server._target_runtime_session import TargetRuntimeSession
+
+    return TargetRuntimeSession(
+        transport,
+        cwd="/tmp",
+        ephemeral=False,
+        started_by_session_id=None,
+        ended_left_turn=False,
+        on_shutdown=lambda: None,
+        derived=cast(Any, object()),
+        provider=None,
+        pins=cast(Any, None),
+        observations=cast(Any, object()),
+        mcp=cast(Any, None),
+        connectors=cast(Any, None),
+    )
+
+
+def test_a_target_session_stays_busy_while_a_main_agent_process_runs() -> None:
+    # Prepare
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, _Attachment()), SESSION_ID, start=None
+    )
+    session = _target_runtime_session(transport)
+
+    # Do
+    transport._batch([_processes_updated("running")])
+    while_running = session.has_active_work
+    transport._batch([_processes_updated("failed")])
+
+    # Assert
+    assert while_running is True
+    assert session.has_active_work is False
+    assert session.has_turn_work is False
+
+
+@pytest.mark.asyncio
+async def test_a_read_sent_before_a_process_update_does_not_overwrite_it() -> None:
+    # Prepare
+    attachment = _LateReadAttachment()
+    transport = _transport.TargetSessionApiTransport(
+        cast(Any, attachment), SESSION_ID, start=None
+    )
+    read = asyncio.create_task(
+        transport.request(
+            "app_server/session/read",
+            SessionReadParams(session_id=SESSION_ID),
+            SessionReadResponse,
+        )
+    )
+    await asyncio.sleep(0)
+
+    # Do
+    transport._batch([_processes_updated("running")])
+    attachment.release.set()
+    await read
+
+    # Assert
+    assert transport.processes_run is True

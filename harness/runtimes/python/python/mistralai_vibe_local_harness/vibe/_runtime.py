@@ -20,7 +20,6 @@ from pydantic import JsonValue, TypeAdapter
 
 from mistralai_vibe_local_harness import HarnessSession
 from mistralai_vibe_local_harness._deprecated_tools import deprecated_tool_failure
-from mistralai_vibe_local_harness._native import direct_tool_key
 from mistralai_vibe_local_harness.protocol import (
     DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES,
     RustAction,
@@ -130,6 +129,7 @@ from mistralai_vibe_local_harness.vibe._errors import (
     HarnessStaleTurnError,
 )
 from mistralai_vibe_local_harness.vibe._fact_recorder import FactRecorder, fact_recorder
+from mistralai_vibe_local_harness.vibe._file_images import is_image_media_type
 from mistralai_vibe_local_harness.vibe._fork import (
     SessionForkSnapshot,
     active_turn_start,
@@ -189,6 +189,7 @@ from mistralai_vibe_local_harness.vibe._recovery_attempts import (
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     CompletionDelta,
     LocalRuntimeAdapterConfig,
+    keeping_creation_agent_tools,
 )
 from mistralai_vibe_local_harness.vibe._self_tools import (
     execute_model_wait,
@@ -313,11 +314,17 @@ class _CoreRejectedInputError(RuntimeError):
         rejection = result.rejection
         self.rejection = rejection
         # Core's own words when it gave any: the repr is for the logs.
-        self.reason = (
-            rejection.error.message
-            if isinstance(rejection, RustInvalidCommandRejection)
-            else repr(rejection)
-        )
+        self.reason = repr(rejection)
+        # The setting Core refused, when it refused a configuration: the same
+        # attribute as the binding's InvalidConfigurationError.field, so a host
+        # reads either one on the cause chain.
+        self.field: str | None = None
+        if isinstance(rejection, RustInvalidCommandRejection):
+            self.reason = rejection.error.message
+            details = rejection.error.details
+            field = details.get("field") if isinstance(details, dict) else None
+            if isinstance(field, str):
+                self.field = field
         super().__init__(f"Core rejected durable input: {result!r}")
 
 
@@ -681,8 +688,11 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         )
         if replayed_config.capabilities != config.capabilities:
             runtime._post_recovery_capabilities = config.capabilities
-        if replayed_config.settings != config.settings:
-            runtime._post_recovery_settings = config.settings
+        settings = keeping_creation_agent_tools(
+            replayed_config.settings, config.settings
+        )
+        if replayed_config.settings != settings:
+            runtime._post_recovery_settings = settings
         if replayed_config.plugins != config.plugins:
             runtime._post_recovery_plugins = list(config.plugins)
         if replayed_config.system_instructions != config.system_instructions:
@@ -1111,13 +1121,17 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     async def committed_history(self) -> list[InteropHistoryMessageV1]:
         """The conversation as the Core holds it: what the model was given."""
+        return history_from_checkpoint(await self.committed_checkpoint())
+
+    async def committed_checkpoint(self) -> dict[str, JsonValue]:
+        """The Core's checkpoint as it stands, whether the store folded it yet."""
         async with self._lock:
             self._guard_open()
             checkpoint, _core_last_input_id = await finish_despite_cancellation(
                 asyncio.to_thread(self._capture_core_generation),
                 name=f"history-capture-{self._store.session_id}",
             )
-            return history_from_checkpoint(checkpoint)
+            return checkpoint
 
     async def snapshot_for_fork(
         self, entry_id: str | None, *, include_entry: bool
@@ -3043,8 +3057,16 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     async def _reconfigure_configuration_locked(
         self, config: RustHarnessConfig, *, compact: bool = True
     ) -> None:
-        params = _configuration_reconfigure_params(config)
         pending = await self._flush_pending_configuration_command(compact=compact)
+        params = _configuration_reconfigure_params(
+            config.model_copy(
+                update={
+                    "settings": keeping_creation_agent_tools(
+                        self._config.settings, config.settings
+                    )
+                }
+            )
+        )
         self._post_recovery_capabilities = None
         self._deferred_capability_updates = []
         self._post_recovery_plugins = None
@@ -3103,7 +3125,6 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             )
 
     async def reconfigure_settings(self, settings: RustHarnessSettings) -> None:
-        params = _settings_reconfigure_params(settings)
         async with self._lock_after_settling_stranded_turn():
             self._guard_open()
             pending = await self._flush_pending_settings_command()
@@ -3111,6 +3132,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             # without this, a resume that stays mid-turn would reinstate the
             # restore-time settings over this one the next time Core goes idle.
             self._post_recovery_settings = None
+            settings = keeping_creation_agent_tools(self._config.settings, settings)
+            params = _settings_reconfigure_params(settings)
             if pending is not None and pending.params == params:
                 return
             if settings == self._config.settings:
@@ -6766,7 +6789,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     def _routed_tool_name(self, model_name: str) -> str:
         """The name history gives the tool Core routes ``model_name`` to, else the name."""
-        key = direct_tool_key(self._config.model_dump_json(by_alias=True), model_name)
+        [key] = self._core.direct_tool_keys([model_name])
         if key is None:
             return model_name
         return RustHarnessHookToolKey.model_validate_json(key).qualified_name
@@ -6913,7 +6936,14 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     def _rewrite_plugins_sync(
         self, plugin_lock: PluginLockV1, config: RustHarnessConfig
     ) -> None:
-        config = config.model_copy(update={"task_id": self._config.task_id})
+        config = config.model_copy(
+            update={
+                "task_id": self._config.task_id,
+                "settings": keeping_creation_agent_tools(
+                    self._config.settings, config.settings
+                ),
+            }
+        )
         stored = self._load_quiescent()
         sequence = stored.runtime_state.snapshot_sequence
         checkpoint, core_last_input_id = self._capture_core_generation()
@@ -7412,11 +7442,17 @@ def _context_measurement_changed(
     )
 
 
-def _image_delivery(context: RustContextSettings) -> tuple[bool, bool]:
-    """Whether the agent model and the compaction model each read images."""
+def _image_delivery(context: RustContextSettings) -> tuple[bool, bool, int | None]:
+    """Whether the agent model and the compaction model each read images, and the
+    compaction model's image limit (the agent's is in the model facts).
+    """
     compaction = context.compaction_model_input_modalities
     agent_images = "image" in context.model_facts.input_modalities
-    return (agent_images, agent_images if compaction is None else "image" in compaction)
+    return (
+        agent_images,
+        agent_images if compaction is None else "image" in compaction,
+        context.compaction_model_max_images or context.model_facts.max_images,
+    )
 
 
 def _settings_reconfigure_params(settings: RustHarnessSettings) -> dict[str, JsonValue]:
@@ -8011,10 +8047,14 @@ __all__ = [
 
 
 def is_image_block(block: object) -> bool:
+    """Whether `block` is an image block, or an embedded resource that holds an image.
+
+    The media type is read by `is_image_media_type`: Core's `embedded_image` rule.
+    """
     if isinstance(block, RustImageContentBlock):
         return True
     return (
         isinstance(block, RustEmbeddedResourceContentBlock)
         and isinstance(block.resource, RustBlobResourceContents)
-        and (block.resource.mime_type or "").startswith("image/")
+        and is_image_media_type(block.resource.mime_type)
     )

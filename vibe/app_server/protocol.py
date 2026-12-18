@@ -135,6 +135,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "artifacts/subscribe",
     "artifacts/sync",
     "callback/result",
+    "config/browser_domains/allow",
     "config/effective/read",
     "config/fields/read",
     "config/proxy/read",
@@ -280,6 +281,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "setup/oidc-cancel",
     "setup/oidc-probe",
     "setup/oidc-clear",
+    "setup/oidc-list-tenants",
+    "setup/oidc-select-tenant",
     "setup/load-credential",
     "setup/status",
     "setup/store-credential",
@@ -529,6 +532,15 @@ class AgentConfig(ProtocolModel):
 SessionOptions = AgentConfig
 
 
+def _hyphenated_uuid(value: str) -> str | None:
+    """``value`` lowercased when it is a UUID in its hyphenated form."""
+    lower = value.lower()
+    try:
+        return lower if str(UUID(lower)) == lower else None
+    except ValueError:
+        return None
+
+
 class SessionOpenParams(ProtocolModel):
     agent_config: AgentConfig = Field(default_factory=AgentConfig)
     history_limit: int = Field(default=200, ge=1, le=500)
@@ -599,6 +611,19 @@ class SessionStartParams(SessionOpenParams):
     # How many session messages and starts led to first_turn since a user
     # wrote; see `SessionPeerSendParams.hops`.
     hops: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+    # The new session's ID, a hyphenated UUID the caller picks to resume it by
+    # later, in any case; kept lowercase. A start under the ID of a saved session,
+    # or of one open anywhere, is refused. Absent, the server mints one.
+    session_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("session_id")
+    @classmethod
+    def _canonical_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if (canonical := _hyphenated_uuid(value)) is None:
+            raise ValueError("sessionId must be a hyphenated UUID")
+        return canonical
 
     @model_validator(mode="after")
     def _projectless_takes_no_worktree(self) -> Self:
@@ -610,8 +635,25 @@ class SessionStartParams(SessionOpenParams):
         return self
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+def _require_non_blank_str(value: str) -> str:
+    if not value.strip():
+        raise ValueError("runtimeGeneration must not be empty")
+    return value
+
+
+RuntimeGeneration = Annotated[StrictStr, AfterValidator(_require_non_blank_str)]
+OptionalRuntimeGeneration = Annotated[
+    RuntimeGeneration | None, Field(exclude_if=_is_none)
+]
+
+
 class SessionStartResponse(EventWatermarkResponse):
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionReadParams(ProtocolModel):
@@ -659,6 +701,7 @@ class SessionLeaseHolder(ProtocolModel):
 
 class SessionReadResponse(EventWatermarkResponse):
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionLeaseUpdate(ProtocolModel):
@@ -691,6 +734,13 @@ class SessionResumeParams(SessionOpenParams):
     it than reads, the server releases it once no client has viewed it for a
     while (see ``session/view`` and ``session/released``)."""
 
+    @field_validator("session_id")
+    @classmethod
+    def _lowercase_uuid(cls, value: str) -> str:
+        # Session IDs are stored lowercase: a launcher may spell its UUID in
+        # capitals, as `session/start` accepts it.
+        return _hyphenated_uuid(value) or value
+
 
 class SessionViewParams(ProtocolModel):
     session_id: str
@@ -712,6 +762,7 @@ class SessionReleasedParams(ProtocolModel):
 
 class SessionResumeResponse(EventWatermarkResponse):
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionContinueParams(SessionOpenParams):
@@ -720,6 +771,7 @@ class SessionContinueParams(SessionOpenParams):
 
 class SessionContinueResponse(EventWatermarkResponse):
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionForkParams(ProtocolModel):
@@ -735,6 +787,7 @@ class SessionForkParams(ProtocolModel):
 class SessionForkResponse(EventWatermarkResponse):
     source_session_id: str
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionStopParams(ProtocolModel):
@@ -969,13 +1022,18 @@ class TurnsInFlightInterruptResponse(ProtocolModel):
     unanswered: list[UnansweredProcess] = Field(default_factory=list)
 
 
+type PendingCallbackStatus = Literal["open", "settled"]
+
+
 class PendingCallbacksReadParams(ProtocolModel):
-    """Every open approval and question of the owner's root sessions, in this
-    process and the other multiplexed processes of its Vibe home; not those
-    of a session a host runs (``SessionHosts``), a subagent's, or an archived
-    session's. A root session a local session started is listed, even when
-    that one was a host's: its own starter is local, so no host shows it.
+    """Open or recently settled approvals and questions of the owner's root
+    sessions (``status``: ``open`` across this process and its multiplexed
+    peers, or ``settled`` paginated newest first from the shared Vibe home).
     """
+
+    status: PendingCallbackStatus = "open"
+    cursor: str | None = None
+    limit: int | None = Field(default=None, ge=1, le=100)
 
 
 class PendingCallbackEntry(ProtocolModel):
@@ -989,11 +1047,15 @@ class PendingCallbackEntry(ProtocolModel):
     # As ``callback/call`` delivers it: its choices or questions included.
     callback: PublicCallbackEntry
     opened_at: int
+    closed_at: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PendingCallbacksReadResponse(ProtocolModel):
-    # Oldest first.
+    # Oldest opened_at first when status == "open"; newest closed_at first when "settled".
     entries: list[PendingCallbackEntry] = Field(default_factory=list)
+    next_cursor: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     unanswered: list[UnansweredProcess] = Field(default_factory=list)
 
 
@@ -1005,9 +1067,15 @@ class SessionStatesChangedParams(ProtocolModel):
     open callbacks of one of its owner's root sessions changed, in this
     process or another multiplexed one. ``session_id`` names the root session
     whose state changed; the client reads again what it shows of it.
+    ``settledChanged`` is set when its settled callbacks changed, the history
+    ``session/pendingCallbacks/read`` lists with ``status="settled"``: an ask
+    was filed, or the session was archived or deleted.
     """
 
     session_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    settled_changed: bool = Field(
+        default=False, exclude_if=lambda value: value is False
+    )
 
 
 class SessionStatesSubscribeParams(ProtocolModel):
@@ -1250,10 +1318,15 @@ SESSION_LIMIT_REPLY_PENDING: Final = "reply_pending"
 # `details.reason` of a session tool error. `not_delivered_in_time`: something
 # a send needed could not be reached in time, so nothing was sent.
 # `session_busy`: another app-server process holds the session and could not
-# be asked; `details.process_id` names it when known.
-type PeerToolRefusal = Literal["not_delivered_in_time", "session_busy"]
+# be asked; `details.process_id` names it when known. `session_archived` and
+# `session_not_found`: the target is archived, or no session has that id.
+type PeerToolRefusal = Literal[
+    "not_delivered_in_time", "session_busy", "session_archived", "session_not_found"
+]
 PEER_SEND_NOT_DELIVERED_IN_TIME: Final = "not_delivered_in_time"
 PEER_SESSION_BUSY: Final = "session_busy"
+PEER_SESSION_ARCHIVED: Final = "session_archived"
+PEER_SESSION_NOT_FOUND: Final = "session_not_found"
 
 # Whether a message another session sends may start a turn on an idle session.
 type PeerDelivery = Literal["queue", "start_turn"]
@@ -1920,6 +1993,10 @@ class SessionRewindSummarizeParams(ProtocolModel):
     entry_id: str
     scope: Literal["from_here", "up_to_here"]
     extra_instructions: str = ""
+    # As for session/rewind: without it, a session whose background processes
+    # run refuses the summary with a CONFLICT whose data reason is
+    # "background_processes_running".
+    stop_background_processes: bool = False
 
 
 class SessionRewindSummarizeResponse(ProtocolModel):
@@ -2510,6 +2587,18 @@ class TelemetrySettingReadResponse(ProtocolModel):
     setting: TelemetrySettingView
 
 
+class BrowserDomainAllowParams(ProtocolModel):
+    origin: str
+
+
+class BrowserDomainAllowResponse(ProtocolModel):
+    origin: str | None = None
+    added: bool = False
+    rejected: bool = False
+    reason: str | None = None
+    failures: list[str] = Field(default_factory=list)
+
+
 class TelemetrySettingUpdateParams(ProtocolModel):
     enabled: bool
 
@@ -2532,6 +2621,7 @@ class PrAutomationSettingView(ProtocolModel):
 class PrAutomationDefaultsView(ProtocolModel):
     available: bool
     auto_fix: PrAutomationSettingView
+    auto_merge: PrAutomationSettingView
     archive_on_merge: PrAutomationSettingView
 
 
@@ -2545,6 +2635,7 @@ class PrAutomationDefaultsReadResponse(ProtocolModel):
 
 class PrAutomationDefaultsUpdateParams(ProtocolModel):
     auto_fix: bool | None = None
+    auto_merge: bool | None = None
     archive_on_merge: bool | None = None
 
 
@@ -3641,8 +3732,11 @@ type HookEventType = Literal[
     "session_start",
     "session_end",
 ]
-# Where a hooks file sits: a project's `.vibe/hooks.toml`, the user's, or a plugin's.
-type HookFileScope = Literal["project", "user", "project_plugin", "user_plugin"]
+# Where a hooks file sits: an MDM-managed file, a project's `.vibe/hooks.toml`,
+# the user's, or a plugin's.
+type HookFileScope = Literal[
+    "managed", "project", "user", "project_plugin", "user_plugin"
+]
 
 
 class HookEntry(ProtocolModel):
@@ -3757,12 +3851,18 @@ class SetupStatusResponse(ProtocolModel):
     theme: str
     supports_browser_sign_in: bool
     oidc_enabled: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Server-resolved OIDC flow (``"browser"`` or ``"device"``) when
+    # ``oidc_enabled`` is true; omitted (``None``) when OIDC is disabled (or
+    # when the flow config is invalid) so legacy wire shapes stay unchanged.
+    oidc_flow: Literal["browser", "device"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Whether storing a Mistral API key via `setup/store-credential` is allowed
-    # under the current auth mechanism and rollout flag. Populated when the CLI
-    # OIDC rollout flag is enabled (`True` for persisted API-key mode or
-    # non-SaaS targets, `False` when OIDC blocks Mistral API-key writes);
-    # omitted (`None`) when the rollout flag is off so legacy wire shapes
-    # remain unchanged.
+    # for this connection under the current auth mechanism and rollout flag.
+    # Populated when the CLI OIDC rollout flag is enabled (`True` for CLI/ACP
+    # connections, persisted API-key mode, or non-SaaS targets; `False` when
+    # OIDC blocks non-CLI Mistral SaaS API-key writes); omitted (`None`) when
+    # the rollout flag is off so legacy wire shapes remain unchanged.
     allow_mistral_api_key_setup: bool | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -3781,7 +3881,7 @@ class SetupStatusResponse(ProtocolModel):
         default=False, exclude_if=lambda value: not value
     )
     # The Mistral provider `--setup` also offers when the seeded provider has
-    # no browser sign-in (a litellm or local model is active).
+    # no browser sign-in (a custom provider or local model is active).
     mistral_provider: SetupProviderView | None = None
     # ``sign_in_urls_derived`` for ``mistral_provider``.
     mistral_sign_in_urls_derived: bool = Field(
@@ -3841,6 +3941,11 @@ class SetupStoreCredentialResponse(ProtocolModel):
     cli_auth_mechanism: CliAuthMechanism | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # The session's environment (the client's on a shared server, else the
+    # parent's) exports the very key this call stored, so the shell's copy
+    # shadows nothing: the wizard skips its "set in your shell" warning. Only
+    # on ``completed``; omitted when false, so an older client still warns.
+    same_as_process_env: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class SetupSubmitChoicesParams(ProtocolModel):
@@ -4015,8 +4120,8 @@ class GoalSetParams(ProtocolModel):
     """Create, replace, or edit the session's goal.
 
     Without a current goal, or with ``replace``, this creates a new goal. Otherwise
-    it edits the current one. An omitted ``token_budget`` keeps the budget; an
-    explicit ``null`` removes it.
+    it edits the current one. An omitted ``token_budget`` or ``cost_budget_usd``
+    keeps that budget; an explicit ``null`` removes it.
     """
 
     session_id: str
@@ -4027,6 +4132,7 @@ class GoalSetParams(ProtocolModel):
     objective: str | None = None
     status: Literal["active", "paused"] | None = None
     token_budget: int | None = None
+    cost_budget_usd: float | None = None
 
 
 class GoalSetResponse(ProtocolModel):
@@ -4231,7 +4337,7 @@ class SubscriptionsListParams(ProtocolModel):
 
 class SubscriptionsListResponse(ProtocolModel):
     # Whether this session can auto-fix its PRs at all: the flags are on and
-    # it runs locally.
+    # it runs in Vibe Desktop.
     available: bool
     subscriptions: list[PublicSubscription]
     # The session's PRs auto-fix can be turned on for.
@@ -4416,6 +4522,23 @@ class TurnEnqueueParams(_TurnQueueInputParams):
     def from_session(self) -> bool:
         return self.sent_by_session or self.sender is not None
 
+    @model_validator(mode="after")
+    def _message_fields_only_from_a_session(self) -> Self:
+        if self.from_session:
+            return self
+        if (
+            self.delivery != "start_turn"
+            or self.hops != 1
+            or self.reply
+            or self.awaiting_answer
+            or self.report
+        ):
+            raise ValueError(
+                "delivery, hops, reply, awaitingAnswer and report are for a "
+                "message from another session"
+            )
+        return self
+
 
 class TurnEnqueueResponse(ProtocolModel):
     # For a message from another session that joined the running turn rather
@@ -4517,8 +4640,24 @@ class TurnQueueResumeResponse(ProtocolModel):
     pass
 
 
+def _reconcile_delivery_id(
+    delivery_id: str | None, idempotency_key: str | None
+) -> str | None:
+    if delivery_id is None:
+        return idempotency_key
+    if not delivery_id.strip():
+        raise ValueError("deliveryId must not be empty")
+    if idempotency_key is not None and idempotency_key != delivery_id:
+        raise ValueError(
+            "deliveryId and idempotencyKey must match when both are provided"
+        )
+    return delivery_id
+
+
 class TurnStartParams(ProtocolModel):
     idempotency_key: str | None = None
+    delivery_id: str | None = None
+    expected_runtime_generation: RuntimeGeneration | None = None
     session_id: str
     message: list[ContentBlock]
     injected: bool = False
@@ -4527,6 +4666,13 @@ class TurnStartParams(ProtocolModel):
     user_display_content: UserDisplayContent | None = None
     mention_stats: MentionStats | None = None
     _context_messages: tuple[Any, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="after")
+    def _validate_delivery_id(self) -> Self:
+        self.idempotency_key = _reconcile_delivery_id(
+            self.delivery_id, self.idempotency_key
+        )
+        return self
 
     @property
     def input(self) -> list[ContentBlock]:
@@ -4544,6 +4690,10 @@ class TurnStartParams(ProtocolModel):
 
 class TurnStartResponse(EventWatermarkResponse):
     turn: PublicTurn
+    delivery_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 NOTHING_TO_RETRY_REASON = "nothing_to_retry"
@@ -4563,6 +4713,8 @@ class TurnRetryResponse(EventWatermarkResponse):
 
 class TurnSteerParams(ProtocolModel):
     idempotency_key: str | None = None
+    delivery_id: str | None = None
+    expected_runtime_generation: RuntimeGeneration | None = None
     session_id: str
     expected_turn_id: str
     message: list[ContentBlock]
@@ -4571,6 +4723,13 @@ class TurnSteerParams(ProtocolModel):
     inject_invoked_skill: bool = True
     mention_stats: MentionStats | None = None
     _context_messages: tuple[Any, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="after")
+    def _validate_delivery_id(self) -> Self:
+        self.idempotency_key = _reconcile_delivery_id(
+            self.delivery_id, self.idempotency_key
+        )
+        return self
 
     @property
     def input(self) -> list[ContentBlock]:
@@ -4588,6 +4747,14 @@ class TurnSteerParams(ProtocolModel):
 
 class TurnSteerResponse(EventWatermarkResponse):
     accepted: Literal[True] = True
+    turn_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    message_entry_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    delivery_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class TurnInterruptParams(ProtocolModel):
@@ -4848,6 +5015,14 @@ class SessionPeerSendResponse(ProtocolModel):
     # turn of an idle session; one that reaches a running turn or starts one
     # does not.
     queued: bool
+    # The session could not be opened to take the message, so it is kept with
+    # the session and read by its next turn after it opens again; no turn was
+    # started by it.
+    stored: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Why the session could not be opened, with `stored`: a session that stays
+    # unopenable never takes the message, which the user may want to hear of.
+    open_error: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    target_opening: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class SessionPeerArchiveParams(ProtocolModel):
@@ -5073,6 +5248,14 @@ class TurnStartedParams(EventNotificationParams):
     turn: PublicTurn
 
 
+class TurnSteeredParams(EventNotificationParams):
+    turn_id: str
+    message_entry_id: str
+    delivery_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class TurnCompletedParams(EventNotificationParams):
     turn: PublicTurn
 
@@ -5091,6 +5274,10 @@ class ArtifactCreatedParams(EventNotificationParams):
 
 
 class ArtifactUpdatedParams(EventNotificationParams):
+    artifact: PublicSessionArtifact
+
+
+class ArtifactDismissedParams(EventNotificationParams):
     artifact: PublicSessionArtifact
 
 
@@ -5127,6 +5314,7 @@ class ProtocolErrorCode(StrEnum):
     NOT_FOUND = auto()
     CONFLICT = auto()
     STALE_TURN = auto()
+    STALE_RUNTIME_GENERATION = auto()
     NOT_STEERABLE = auto()
     CALLBACK_CLOSED = auto()
     COMPACTION_FAILED = auto()

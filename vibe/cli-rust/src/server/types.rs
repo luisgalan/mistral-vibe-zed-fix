@@ -65,6 +65,14 @@ pub mod method {
     pub const TURN_QUEUE_REMOVE: &str = "session/turn/queue/remove";
     /// Rewrite a queued prompt in place, keeping its id and FIFO position.
     pub const TURN_QUEUE_REPLACE: &str = "session/turn/queue/replace";
+    /// Hold a queued prompt on the server while the user edits it.
+    pub const TURN_QUEUE_EDIT_START: &str = "session/turn/queue/edit/start";
+    /// Save an edited queued prompt and release its edit hold.
+    pub const TURN_QUEUE_EDIT_SAVE: &str = "session/turn/queue/edit/save";
+    /// Release an edit hold unchanged.
+    pub const TURN_QUEUE_EDIT_CANCEL: &str = "session/turn/queue/edit/cancel";
+    /// Drop an abandoned edit hold and pause the queue.
+    pub const TURN_QUEUE_EDIT_ABANDON: &str = "session/turn/queue/edit/abandon";
     /// Atomically transfer an accepted queue item into the active turn.
     pub const TURN_QUEUE_STEER: &str = "session/turn/queue/steer";
     /// Release a queue the server paused, e.g. after an interrupt.
@@ -117,6 +125,7 @@ pub mod method {
     /// Move a session to another folder in place.
     pub const SESSION_RELOCATE: &str = "session/relocate";
     pub const SESSION_MARK_AS_SEEN: &str = "session/markAsSeen";
+    pub const SESSION_MARK_AS_UNSEEN: &str = "session/markAsUnseen";
     pub const PROJECTS_LIST: &str = "projects/list";
     /// Create, replace, edit, pause or resume the session's goal.
     pub const GOAL_SET: &str = "goal/set";
@@ -221,6 +230,8 @@ pub mod server_method {
 /// Server -> client notification methods this client reduces.
 pub mod notification {
     pub const SERVER_DISCONNECTED: &str = "__server_disconnected";
+    /// The shared server dropped notifications to this connection and caught up: read again.
+    pub const CONNECTION_RESYNC: &str = "connection/resync";
     /// Client-synthesized: a `callback/result` denial was rejected by the server
     /// (sent by the deny watcher, reduced by the headless consumer).
     pub const CALLBACK_RESULT_FAILED: &str = "__callback_result_failed";
@@ -267,6 +278,7 @@ pub mod notification {
     pub const ARTIFACTS_CREATED: &str = "artifacts/created";
     /// A session artifact changed (markViewed, provider sync).
     pub const ARTIFACTS_UPDATED: &str = "artifacts/updated";
+    pub const ARTIFACTS_DISMISSED: &str = "artifacts/dismissed";
 }
 
 // JSON-RPC envelopes.
@@ -367,6 +379,11 @@ impl RpcError {
         self.code() == "conflict" && self.harness_code() == Some("session_busy")
     }
 
+    /// Whether a new session's ID is a saved session's (`conflict` + `harnessCode == "session_exists"`).
+    pub fn is_session_exists(&self) -> bool {
+        self.code() == "conflict" && self.harness_code() == Some("session_exists")
+    }
+
     /// Whether the peer does not know the method (an older app-server).
     pub fn is_method_not_found(&self) -> bool {
         matches!(self.code().as_str(), "method_not_found" | "-32601")
@@ -436,6 +453,8 @@ pub struct SessionStartParams {
     /// resume: the server counts it as opened only once it gets a message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// `WorktreeInput` (app-server `protocol.py`): create-or-reuse a named worktree,
@@ -532,6 +551,24 @@ pub struct TurnQueueReplaceParams {
     pub idempotency_key: String,
     pub session_id: String,
     pub queue_item_id: String,
+    pub entries: Vec<TurnInputEntry>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnQueueEditParams {
+    pub session_id: String,
+    pub queue_item_id: String,
+    pub edit_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnQueueEditSaveParams {
+    pub session_id: String,
+    pub queue_item_id: String,
+    pub edit_id: String,
+    pub idempotency_key: String,
     pub entries: Vec<TurnInputEntry>,
 }
 
@@ -899,8 +936,9 @@ pub struct NoticeEntry {
     pub level: String,
     #[serde(default)]
     pub message: String,
+    // Boxed: notices ride `HistoryEntry`, whose variant sizes clippy bounds.
     #[serde(default)]
-    pub detail: Option<NoticeDetail>,
+    pub detail: Option<Box<NoticeDetail>>,
     #[serde(default, rename = "createdAt")]
     pub created_at: Option<u64>,
 }
@@ -937,6 +975,17 @@ pub struct NoticeDetail {
     pub token_budget: Option<u64>,
     #[serde(default, rename = "timeUsedSeconds")]
     pub time_used_seconds: Option<u64>,
+    // Boxed: notices ride `HistoryEntry`, whose variant sizes clippy bounds.
+    #[serde(default, deserialize_with = "super::proto_goal::lenient_cost")]
+    pub cost: Option<Box<super::proto_goal::GoalCost>>,
+    #[serde(
+        default,
+        rename = "costBudgetUsd",
+        deserialize_with = "super::proto_goal::lenient_usd"
+    )]
+    pub cost_budget_usd: Option<f64>,
+    #[serde(default, rename = "reachedBudget")]
+    pub reached_budget: Option<super::proto_goal::ReachedBudget>,
 }
 
 /// `workspace/git/worktrees/remove` params. `force`, `deleteBranch`, and

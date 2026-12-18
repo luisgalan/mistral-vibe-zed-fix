@@ -16,7 +16,7 @@ pub enum FallbackReason {
     Refused(Option<String>),
     ServerExited(Option<i32>),
     NotResponding,
-    /// A hello error: `build_mismatch`, `bad_hello`, or a `not_allowed` reason.
+    /// A hello error: `build_mismatch`, `bad_hello`, `overloaded`, or a `not_allowed` reason.
     HelloRefused(String),
     InitializeFailed(String),
     /// `ok`, then the end of the stream before `initialize`, on every server started in turn.
@@ -33,10 +33,13 @@ impl FallbackReason {
             Self::Refused(_) => "refused".into(),
             Self::ServerExited(_) => "server_exited".into(),
             Self::NotResponding => "not_responding".into(),
+            // CLIs built before `overloaded` existed (VIBE-6939) report it as `not_allowed`.
             Self::HelloRefused(error) => match error.as_str() {
-                "build_mismatch" | "bad_hello" | "not_vibe_cli" | "started_by_a_session" => {
-                    error.clone()
-                }
+                "build_mismatch"
+                | "bad_hello"
+                | "overloaded"
+                | "not_vibe_cli"
+                | "started_by_a_session" => error.clone(),
                 _ => "not_allowed".into(),
             },
             Self::InitializeFailed(_) => "initialize_failed".into(),
@@ -48,7 +51,7 @@ impl FallbackReason {
     pub fn line(&self) -> String {
         let why = match self {
             Self::RunDirRejected(detail) => format!("its run directory was refused ({detail})"),
-            Self::WrongOwner => "its socket belongs to another user".into(),
+            Self::WrongOwner => "its endpoint is not served by this user's own server".into(),
             Self::SpawnFailed(detail) => {
                 format!("the shared app server could not start ({detail})")
             }
@@ -64,6 +67,9 @@ impl FallbackReason {
             Self::NotResponding => {
                 "the shared app server did not answer; run `vibe stop --force` if it is stuck"
                     .into()
+            }
+            Self::HelloRefused(error) if error == "overloaded" => {
+                "the shared app server had too many CLIs to check at once".into()
             }
             Self::HelloRefused(error) => {
                 format!("the shared app server refused this CLI ({error})")

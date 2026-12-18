@@ -356,8 +356,8 @@ class SessionResource:
         page = await self._fetch_history_page(
             cursor=entry_id, limit=limit, sort_direction="backward"
         )
-        self._state.state.history_before_cursor = page.next_cursor
         self._state.projection.prepend_history_page(page.items)
+        self._state.state.history_before_cursor = page.next_cursor
         return page
 
     async def list_history(
@@ -461,6 +461,7 @@ class SessionResource:
         *,
         scope: Literal["from_here", "up_to_here"],
         extra_instructions: str = "",
+        stop_background_processes: bool = False,
     ) -> SessionRewindSummarizeResponse:
         client = await self._connection.connect()
         response = validate_wire(
@@ -472,6 +473,7 @@ class SessionResource:
                     entry_id=entry_id,
                     scope=scope,
                     extra_instructions=extra_instructions,
+                    stop_background_processes=stop_background_processes,
                 ),
             ),
         )

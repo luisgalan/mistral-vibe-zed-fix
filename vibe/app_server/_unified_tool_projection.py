@@ -463,8 +463,27 @@ def project_unified_history_entry(
     projected = _project_call(detail.effect, display_roots)
     if projected is None:
         return entry
+    effect_detail = projected.detail
+    if (
+        isinstance(effect_detail, WebFetchEffectDetail)
+        and effect_detail.input is not None
+    ):
+        # Approval prompts must always show the full URL including query string,
+        # never truncated to the domain alone.
+        full_url = effect_detail.input.url
+        effect_detail = effect_detail.model_copy(
+            update={
+                "display": effect_detail.display.model_copy(
+                    update={
+                        "summary": f"Fetching: {full_url}",
+                        "message": full_url,
+                        "settled_message": full_url,
+                    }
+                )
+            }
+        )
     return entry.model_copy(
-        update={"detail": detail.model_copy(update={"effect": projected.detail})}
+        update={"detail": detail.model_copy(update={"effect": effect_detail})}
     )
 
 
@@ -2583,6 +2602,38 @@ def _project_pull_request_switch(
     )
 
 
+def _project_pull_request_list(
+    detail: GenericEffectDetail, *, verb: str, settled: str, place: str
+) -> _ProjectedCall:
+    arguments = detail.input if isinstance(detail.input, dict) else {}
+    pull_request = arguments.get("pull_request")
+    if not isinstance(pull_request, str) or not pull_request.strip():
+        raise ValueError(f"{detail.tool_name} names no pull request")
+    message = f"{_pull_request_name(pull_request)} {place} this session's pull requests"
+    display = EffectCallDisplay(
+        summary=f"{verb} {message}",
+        verb=verb,
+        message=message,
+        settled_verb=settled,
+        settled_message=message,
+        status_text=f"Waiting for approval: {verb.lower()} {message}",
+    )
+
+    def project_result(state: CompletedEffectState) -> CompletedEffectState:
+        return state.model_copy(
+            update={
+                "display": state.display.model_copy(
+                    update={"verb": settled, "message": message}
+                )
+            }
+        )
+
+    return _ProjectedCall(
+        detail=detail.model_copy(update={"display": display}),
+        project_result=project_result,
+    )
+
+
 _PATH_PROJECTORS: dict[
     str, Callable[[GenericEffectDetail, Sequence[Path]], _ProjectedCall]
 ] = {
@@ -2609,7 +2660,9 @@ _CALL_PROJECTORS: dict[str, Callable[[GenericEffectDetail], _ProjectedCall]] = {
     "connector_web_search.web_search": _project_connector_web_search,
     "connector_web_search.open_url": _project_connector_open_url,
     "web_search": _project_web_search,
+    "vibe.web_search": _project_web_search,
     "web_fetch": _project_web_fetch,
+    "vibe.web_fetch": _project_web_fetch,
     "todo": _project_todo,
     "vibe.todo": _project_todo,
     "vibe.cron": _project_cron,
@@ -2623,6 +2676,12 @@ _CALL_PROJECTORS: dict[str, Callable[[GenericEffectDetail], _ProjectedCall]] = {
     ),
     "vibe.set_pr_auto_merge": partial(
         _project_pull_request_switch, switch="auto-merge"
+    ),
+    "vibe.attach_pull_request": partial(
+        _project_pull_request_list, verb="Adding", settled="Added", place="to"
+    ),
+    "vibe.detach_pull_request": partial(
+        _project_pull_request_list, verb="Removing", settled="Removed", place="from"
     ),
 }
 
@@ -2639,7 +2698,9 @@ _TOOL_CATEGORIES: dict[str, UnifiedToolCategory] = {
     "connector_web_search.web_search": "web_search",
     "connector_web_search.open_url": "web_fetch",
     "web_search": "web_search",
+    "vibe.web_search": "web_search",
     "web_fetch": "web_fetch",
+    "vibe.web_fetch": "web_fetch",
     "grep": "file_search",
     "todo": "todo",
     "vibe.todo": "todo",

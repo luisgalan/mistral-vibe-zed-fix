@@ -3,11 +3,12 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use super::hello::{ask, HelloRequest, Intent};
+use super::endpoint::ask_registered;
+use super::hello::{HelloRequest, Intent};
 use super::registry::{shared_servers, Host};
 use super::report::{
-    endpoint_closed, not_taking_connections, now_ms, refusal, server_line, server_name,
-    session_line, unanswered_status, unreadable_line,
+    now_ms, refusal, server_line, server_name, session_line, status_failure_line, too_busy,
+    unreadable_line,
 };
 
 /// Which servers the commands reach, and the build they say they are.
@@ -32,7 +33,7 @@ pub async fn status(scope: &Scope, out: &mut dyn Write) -> io::Result<bool> {
         if index > 0 {
             writeln!(out)?;
         }
-        match ask(&entry.endpoint, &request).await {
+        match ask_registered(&entry.endpoint, entry.pid, &request).await {
             Ok(answer) if answer.ok => {
                 writeln!(out, "{}", server_line(entry, &answer, now_ms()))?;
                 if answer.sessions.is_empty() {
@@ -42,16 +43,19 @@ pub async fn status(scope: &Scope, out: &mut dyn Write) -> io::Result<bool> {
                     writeln!(out, "{}", session_line(session))?;
                 }
             }
+            Ok(answer) if too_busy(&answer) => writeln!(
+                out,
+                "{} is too busy to check this CLI right now (too many connections waiting to be \
+                 checked). Try again in a moment.",
+                server_name(entry)
+            )?,
             Ok(answer) => writeln!(
                 out,
                 "{} refused to answer ({}).",
                 server_name(entry),
                 refusal(&answer)
             )?,
-            Err(failure) if endpoint_closed(&failure) => {
-                writeln!(out, "{}", not_taking_connections(entry))?
-            }
-            Err(failure) => writeln!(out, "{}", unanswered_status(entry, &failure))?,
+            Err(failure) => writeln!(out, "{}", status_failure_line(entry, &failure))?,
         }
     }
     if !registry.servers.is_empty() && !registry.unreadable.is_empty() {

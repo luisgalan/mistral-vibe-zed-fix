@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, nullcontext, suppress
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
+import dataclasses
 from functools import partial
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import threading
 import time
@@ -22,7 +24,10 @@ from unittest.mock import AsyncMock, Mock
 import uuid
 
 import httpx
-from mistralai.vibe.harness.app_server.session import procedures as target_procedures
+from mistralai.vibe.harness.app_server.session import (
+    local_store,
+    procedures as target_procedures,
+)
 from mistralai.vibe.harness.app_server.session.models import PageRequest
 from mistralai.vibe.harness.app_server.session.transport import (
     SessionConfigRejectedError,
@@ -37,7 +42,10 @@ import pytest_asyncio
 import respx
 import tomli_w
 
-from mistralai_vibe_local_harness.vibe import UtilityReply
+from mistralai_vibe_local_harness.vibe import UtilityReply, _recovery_attempts as ra
+from mistralai_vibe_local_harness.vibe._mcp_models import MCPSourceState
+from mistralai_vibe_local_harness.vibe._session_owner import write_owner
+from mistralai_vibe_local_harness.vibe._storage import SessionLease
 from tests.app_server.backend_contract.conftest import (
     add_alternate_model,
     connect_backend_contract_client,
@@ -46,27 +54,42 @@ from tests.app_server.backend_contract.conftest import (
     stop_session,
     until_idle,
 )
+from tests.constants import MISTRAL_BASE_URL
 from tests.mock.utils import utility_reply
 from tests.stubs import fake_mcp_stdio_server
+from tests.stubs.app_server import FakeSessionBackendServices
 from vibe.app_server import (
     _mcp_discovery_service,
     _session_api_commands,
+    _session_api_path,
+    _target_recovery,
     _target_session_pins,
     _target_session_store,
+    _target_tail_reads,
     _vision,
 )
 from vibe.app_server._config_writer import SessionConfigWriter
+from vibe.app_server._local_projects import LocalProjectStore
+from vibe.app_server._mcp_auth import MCPAuthenticationService
 from vibe.app_server._patch import apply_json_patch
 from vibe.app_server._process_services import ProcessServices
+from vibe.app_server._runtime import HarnessProcess
 from vibe.app_server._runtime_host_port import (
     TARGET_JOURNAL,
     TARGET_RUNTIME_UNSUPPORTED,
     OpenRequest,
     sessions_dir,
 )
-from vibe.app_server._session_api_path import SessionApiPath
+from vibe.app_server._session_api_path import WINDOW_MAX_BYTES, SessionApiPath
 from vibe.app_server._session_api_streams import SessionApiStreams
-from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._session_backend_port import (
+    SessionBackend,
+    SessionBackendError,
+    SessionBackendHost,
+)
+from vibe.app_server._subscription_index import subscription_index
+from vibe.app_server._target_connectors import TargetSessionConnectors
+from vibe.app_server._target_mcp import TargetSessionMCP
 from vibe.app_server._target_runtime import TargetRuntimeHost
 from vibe.app_server._target_runtime_session import TargetRuntimeSession
 from vibe.app_server._target_session_store import TargetSessionStore, _RuntimeState
@@ -75,7 +98,20 @@ from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendAdapter,
     UnifiedHarnessBackendHostAdapter,
 )
-from vibe.app_server.approvals.gate import USER_DENIAL_REASON
+from vibe.app_server.approvals.gate import (
+    USER_DENIAL_REASON,
+    ApprovalGate,
+    OpenApproval,
+    UserAnswer,
+)
+from vibe.app_server.approvals.policy import (
+    AskUser,
+    ConversationFacts,
+    GatedCall,
+    PolicyAnswer,
+    RuleOutcome,
+    Settlement,
+)
 from vibe.app_server.approvals.session_api import SessionApiApprovalTransport
 from vibe.app_server.client import AppServerClient
 from vibe.app_server.models import (
@@ -93,11 +129,13 @@ from vibe.app_server.models import (
     PublicHistoryEntry,
     PublicMessageEntry,
     PublicNoticeEntry,
+    PublicSessionProject,
     PublicTurnStatus,
     PublicTurnStopReason,
     SessionTextContentBlock,
     SkillEffectDetail,
     TextContentBlock,
+    TurnContextInputEntry,
     TurnUserInputEntry,
 )
 from vibe.app_server.protocol import (
@@ -145,6 +183,7 @@ from vibe.app_server.protocol import (
     RuntimeReadResponse,
     RuntimeSnapshot,
     ServerRequest,
+    ServerWarningParams,
     SessionArchiveParams,
     SessionCompactParams,
     SessionContinueParams,
@@ -158,6 +197,8 @@ from vibe.app_server.protocol import (
     SessionListResponse,
     SessionMessageSender,
     SessionMoveParams,
+    SessionMoveResponse,
+    SessionMoveToLocalProject,
     SessionMoveToNoProject,
     SessionOptions,
     SessionPinParams,
@@ -179,9 +220,20 @@ from vibe.app_server.protocol import (
     SessionTitleUpdateParams,
     SessionTurnsListParams,
     SessionTurnsListResponse,
+    SkillsSetEnabledParams,
     TurnEnqueueParams,
     TurnEnqueueResponse,
     TurnInterruptParams,
+    TurnQueueEditSaveParams,
+    TurnQueueEditSaveResponse,
+    TurnQueueEditStartParams,
+    TurnQueueEditStartResponse,
+    TurnQueueReadParams,
+    TurnQueueReadResponse,
+    TurnQueueReplaceParams,
+    TurnQueueReplaceResponse,
+    TurnQueueResumeParams,
+    TurnQueueResumeResponse,
     TurnRetryParams,
     TurnRetryResponse,
     TurnStartParams,
@@ -191,7 +243,7 @@ from vibe.app_server.protocol import (
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.trusted_folders import trusted_folders_manager
 from vibe.user_content import UserDisplayContent
-from vibe.utils import api_keys
+from vibe.utils import keyring_reads
 from vibe.utils.images import MAX_IMAGE_BYTES
 from vibe.utils.retry_prompt import build_retry_prompt
 
@@ -309,6 +361,17 @@ async def _resume(client: AppServerClient, session_id: str) -> object:
     return await client.request(
         "session/resume", SessionResumeParams(session_id=session_id)
     )
+
+
+def _saved_user_message_id(session_folder: Path, text: str) -> str:
+    record = json.loads((session_folder / "target" / "session.record.json").read_text())
+    [entry_id] = [
+        entry["id"]
+        for entry in record["state"]["history"]["items"]
+        if entry.get("role") == "user"
+        and any(block.get("text") == text for block in entry.get("content") or [])
+    ]
+    return entry_id
 
 
 def _meta(session_folder: Path) -> dict[str, Any]:
@@ -823,15 +886,16 @@ async def test_a_model_picked_while_the_session_starts_runs_from_the_next_turn(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("other_provider_model")
-async def test_a_model_of_another_provider_picked_while_the_session_starts_is_refused(
+@pytest.mark.usefixtures("alternate_on_other_provider")
+async def test_a_model_of_another_provider_picked_while_the_session_starts_is_written(
     vibe_client: AppServerClient,
     session_id: str,
+    session_folder: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The start names the provider before it runs, as after it."""
+    """The start writes it before any command runs, with its provider's key."""
     # Prepare
     reached, release = threading.Event(), threading.Event()
     save_provider = _target_session_store.TargetSessionStore._save_provider
@@ -852,8 +916,72 @@ async def test_a_model_of_another_provider_picked_while_the_session_starts_is_re
 
     # Do
     try:
+        picked = await _pick_model(
+            vibe_client, session_id, "alternate", session_only=True
+        )
+    finally:
+        release.set()
+    await first
+    await _run_turn(vibe_client, session_id, "again")
+
+    # Assert
+    assert picked.status == RuntimeMutationStatus.APPLIED
+    assert _sent_model(target_model) == "other-model"
+    headers = target_model.calls.last.request.headers
+    assert headers["authorization"] == "Bearer other-key"
+    assert (session_folder / "target" / "provider").read_text() == "other"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unsupported_provider_model")
+@pytest.mark.parametrize("held_at", ["connector read", "provider save"])
+async def test_a_model_of_a_provider_the_target_cannot_run_picked_while_it_starts_is_refused(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+    held_at: str,
+) -> None:
+    """Refused when picked, as after the start, not answered as applied while
+    the start cannot write it: from the start's first step, its read of the
+    connectors, to the save of its provider.
+    """
+    # Prepare
+    reached, release = threading.Event(), threading.Event()
+    if held_at == "provider save":
+        save_provider = _target_session_store.TargetSessionStore._save_provider
+
+        def held(
+            store: _target_session_store.TargetSessionStore,
+            session_id: str,
+            provider: str,
+        ) -> None:
+            reached.set()
+            release.wait(10)
+            save_provider(store, session_id, provider)
+
+        monkeypatch.setattr(
+            _target_session_store.TargetSessionStore, "_save_provider", held
+        )
+    else:
+        read = TargetSessionConnectors.read
+
+        async def held_read(connectors: TargetSessionConnectors) -> Any:
+            if not reached.is_set():
+                reached.set()
+                await asyncio.to_thread(release.wait, 10)
+            return await read(connectors)
+
+        monkeypatch.setattr(TargetSessionConnectors, "read", held_read)
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    first = asyncio.create_task(_run_turn(vibe_client, session_id, "hi"))
+    assert await asyncio.to_thread(reached.wait, 10)
+
+    # Do
+    try:
         error = await refused(
-            _pick_model(vibe_client, session_id, "other", session_only=True)
+            _pick_model(vibe_client, session_id, "unsupported", session_only=True)
         )
     finally:
         release.set()
@@ -862,7 +990,7 @@ async def test_a_model_of_another_provider_picked_while_the_session_starts_is_re
 
     # Assert
     assert error.code == ProtocolErrorCode.INVALID_PARAMS
-    assert "provider 'mistral'" in error.message
+    assert "API style of provider 'unsupported'" in error.message
     assert _sent_model(target_model) == "mistral-vibe-cli-latest"
 
 
@@ -920,34 +1048,141 @@ def other_provider_model(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("other_provider_model", "finished_turn")
+@pytest.mark.usefixtures("alternate_on_other_provider", "finished_turn")
 @_PICK_SCOPES
-async def test_a_model_of_another_provider_is_refused_after_the_first_turn(
+async def test_a_model_of_another_provider_runs_from_the_next_turn_and_on_resume(
     vibe_client: AppServerClient,
     session_id: str,
+    session_folder: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
     session_only: bool,
 ) -> None:
+    """As on a local Session: the Session moves to that provider and its key,
+    and a resume keeps them.
+    """
     # Prepare
     target_model.mock(return_value=backend_contract_mistral_response("Hello"))
 
     # Do
-    error = await refused(
-        _pick_model(vibe_client, session_id, "other", session_only=session_only)
+    picked = await _pick_model(
+        vibe_client, session_id, "alternate", session_only=session_only
     )
-    # The refused pick is not kept: a later change applies.
+    await _run_turn(vibe_client, session_id, "again")
+    next_turn = target_model.calls.last.request
+    await stop_session(vibe_client, session_id)
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        await _run_turn(client, session_id, "later")
+    resumed = target_model.calls.last.request
+
+    # Assert
+    assert picked.status == RuntimeMutationStatus.APPLIED
+    for request in (next_turn, resumed):
+        assert json.loads(request.content)["model"] == "other-model"
+        assert request.headers["authorization"] == "Bearer other-key"
+    assert (session_folder / "target" / "provider").read_text() == "other"
+
+
+@pytest.fixture
+def unsupported_provider_model(config_dir: Path) -> None:
+    """A model with the alias ``unsupported`` on a provider whose API style
+    target Sessions cannot run.
+    """
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["providers"].append({
+        "name": "unsupported",
+        "api_base": "https://unsupported.example/v1",
+        "api_key_env_var": "MISTRAL_API_KEY",
+        "backend": "generic",
+        "api_style": "vertex-anthropic",
+    })
+    config["models"].append({
+        "name": "unsupported-model",
+        "provider": "unsupported",
+        "alias": "unsupported",
+    })
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unsupported_provider_model")
+async def test_a_model_of_a_provider_the_target_cannot_run_is_refused(
+    vibe_client: AppServerClient,
+    session_id: str,
+    waiting_turn: tuple[str, str],
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """Refused before it is saved, during a Turn as when idle, as any model the
+    Session cannot take: it keeps its model.
+    """
+    # Prepare
+    _, callback_id = waiting_turn
+
+    # Do
+    during = await refused(
+        _pick_model(vibe_client, session_id, "unsupported", session_only=True)
+    )
     await vibe_client.request(
-        "session/approvalPolicy/update",
-        ApprovalPolicySwitchParams(
-            session_id=session_id, approval_policy="auto-approve"
-        ),
+        "callback/result", _approval(session_id, callback_id, "approve")
+    )
+    await until_idle(vibe_client, session_id)
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    idle = await refused(
+        _pick_model(vibe_client, session_id, "unsupported", session_only=False)
     )
     await _run_turn(vibe_client, session_id, "again")
 
     # Assert
-    assert error.code == ProtocolErrorCode.INVALID_PARAMS
-    assert "provider 'mistral'" in error.message
+    for error in (during, idle):
+        assert error.code == ProtocolErrorCode.INVALID_PARAMS
+        assert "API style of provider 'unsupported'" in error.message
+    assert _sent_model(target_model) == "mistral-vibe-cli-latest"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_on_other_provider")
+async def test_a_parked_pick_whose_provider_is_gone_at_its_apply_is_dropped(
+    vibe_client: AppServerClient,
+    session_id: str,
+    waiting_turn: tuple[str, str],
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pick parked during a Turn whose provider the folder's config no longer
+    has when the Turn ends is refused as one the target cannot run: it is
+    dropped, not kept parked and tried again at each boundary, and the
+    Session keeps its model.
+    """
+    # Prepare
+    _, callback_id = waiting_turn
+    picked = await _pick_model(vibe_client, session_id, "alternate", session_only=True)
+
+    tries: list[object] = []
+
+    def removed(context: object, derived: object) -> NoReturn:
+        tries.append(derived)
+        raise ValueError("Provider 'other' not found in configuration.")
+
+    monkeypatch.setattr(_target_session_store, "_provider_config", removed)
+
+    # Do
+    await vibe_client.request(
+        "callback/result", _approval(session_id, callback_id, "approve")
+    )
+    await until_idle(vibe_client, session_id)
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    await _run_turn(vibe_client, session_id, "again")
+    turns = (await read_session(vibe_client, session_id)).state.turns or []
+
+    # Assert
+    assert picked.status == RuntimeMutationStatus.PENDING
+    assert len(tries) == 1
+    assert turns[-1].status.value == "completed"
     assert _sent_model(target_model) == "mistral-vibe-cli-latest"
 
 
@@ -1000,8 +1235,8 @@ async def test_a_model_picked_after_the_provider_moved_its_credential_keeps_the_
     process_services: ProcessServices,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The Session keeps its provider's endpoint and credential variable, which
-    the target runtime refuses to change: only the model changes.
+    """A model of the same provider keeps the endpoint and credential variable
+    the Session runs: only the model changes.
     """
     # Prepare
     await stop_session(vibe_client, session_id)
@@ -1090,6 +1325,135 @@ async def test_a_model_picked_after_a_turn_is_restored_on_resume(
 
     # Assert
     assert _sent_model(target_model) == "alternate-model"
+
+
+@pytest.fixture
+def no_resident_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reopened Sessions keep none of their saved history in memory."""
+    reads = _target_tail_reads.TAIL_READS
+    assert reads is not None
+    policy = dataclasses.replace(reads.residency_policy, resident_history_bytes=1)
+    monkeypatch.setattr(
+        _target_tail_reads,
+        "TAIL_READS",
+        dataclasses.replace(reads, residency_policy=policy),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.target_tail_reads
+@pytest.mark.usefixtures("no_resident_history")
+async def test_a_resumed_session_never_reads_its_whole_saved_history(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Session ran two Turns and was stopped; a reopen keeps none of its saved
+        history in memory, and reading a saved record whole fails.
+    *Do*: Resume it in another app server and run a Turn.
+    *Assert*: The resume finds the last user message among the entries left on disk, the
+        Turn sends the model the whole conversation, and neither the reopen nor the Turn
+        read the saved history back whole: only bounded pages of it.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _run_turn(vibe_client, session_id, "second")
+    await stop_session(vibe_client, session_id)
+
+    def whole_record(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("the whole saved record was read")
+
+    second = _saved_user_message_id(session_folder, "second")
+    monkeypatch.setattr(local_store, "_load_snapshot", whole_record)
+    whole_reads: list[int] = []
+    reads = _target_tail_reads.TAIL_READS
+    assert reads is not None
+    entries = reads.cold_history.entries
+
+    def bounded_entries(
+        self: Any, start: int = 0, stop: int | None = None
+    ) -> list[Any]:
+        if start == 0 and stop is None and self.count:
+            whole_reads.append(self.count)
+        return entries(self, start, stop)
+
+    monkeypatch.setattr(reads.cold_history, "entries", bounded_entries)
+
+    # Do
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        store = process_services.target_runtimes.for_storage_root(
+            str(session_folder.parent.parent)
+        )._store
+        assert store is not None
+        resumed_summary = store._snapshot_summaries[session_id].saved_message_id
+        resumed_message = await store._saved_message_id(session_id)
+        await _run_turn(client, session_id, "again")
+
+    # Assert
+    assert (resumed_summary, resumed_message) == (second, second)
+    sent = json.loads(target_model.calls.last.request.content)["messages"]
+    texts = [
+        message.get("content") for message in sent if message.get("role") == "user"
+    ]
+    assert [text for text in texts if text in {"first", "second", "again"}] == [
+        "first",
+        "second",
+        "again",
+    ]
+    assert whole_reads == []
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_session_on_a_harness_without_the_tail_reopen_runs_its_whole_history(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Session ran two Turns and was stopped, and the harness offers no reopen with
+        only the newest history.
+    *Do*: Resume it in another app server and run a Turn.
+    *Assert*: The resume finds the last user message and the Turn sends the model the whole
+        conversation, as a reopen did before that reopen existed.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _run_turn(vibe_client, session_id, "second")
+    await stop_session(vibe_client, session_id)
+    monkeypatch.setattr(_target_tail_reads, "TAIL_READS", None)
+
+    # Do
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        store = process_services.target_runtimes.for_storage_root(
+            str(session_folder.parent.parent)
+        )._store
+        assert store is not None
+        resumed_message = await store._saved_message_id(session_id)
+        await _run_turn(client, session_id, "again")
+
+    # Assert
+    second = _saved_user_message_id(session_folder, "second")
+    assert resumed_message == second
+    sent = json.loads(target_model.calls.last.request.content)["messages"]
+    texts = [
+        message.get("content") for message in sent if message.get("role") == "user"
+    ]
+    assert [text for text in texts if text in {"first", "second", "again"}] == [
+        "first",
+        "second",
+        "again",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1541,17 +1905,16 @@ async def test_a_session_saved_without_its_provider_refuses_another_compaction_m
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("other_provider_model", "finished_turn")
-async def test_a_pick_of_another_provider_the_check_missed_is_refused_at_its_apply(
+@pytest.mark.usefixtures("alternate_on_other_provider", "finished_turn")
+async def test_a_pick_of_another_provider_the_check_missed_is_written_at_its_apply(
     vibe_client: AppServerClient,
     session_id: str,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pick checked before the first command bound the provider is applied
-    after: it is refused there, not answered as applied while the Session
-    keeps its model.
+    """A pick the check did not write is written at its apply, with its
+    provider's key, not answered as applied while the Session keeps its model.
     """
 
     # Prepare
@@ -1566,15 +1929,14 @@ async def test_a_pick_of_another_provider_the_check_missed_is_refused_at_its_app
     target_model.mock(return_value=backend_contract_mistral_response("Hello"))
 
     # Do
-    error = await refused(
-        _pick_model(vibe_client, session_id, "other", session_only=True)
-    )
+    picked = await _pick_model(vibe_client, session_id, "alternate", session_only=True)
     await _run_turn(vibe_client, session_id, "again")
 
     # Assert
-    assert error.code == ProtocolErrorCode.INVALID_PARAMS
-    assert "cannot switch to a model of provider 'other'" in error.message
-    assert _sent_model(target_model) == "mistral-vibe-cli-latest"
+    assert picked.status == RuntimeMutationStatus.APPLIED
+    assert _sent_model(target_model) == "other-model"
+    headers = target_model.calls.last.request.headers
+    assert headers["authorization"] == "Bearer other-key"
 
 
 @pytest.mark.asyncio
@@ -2802,6 +3164,612 @@ async def test_a_resume_that_interrupts_the_left_turn_ends_it(
     assert [session.ended_left_turn for session in opened] == [True, False]
 
 
+@pytest.mark.asyncio
+async def test_a_resume_that_interrupts_the_left_turn_sends_no_model_call(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A target-runtime Session stopped while its Turn's model call runs.
+    *Do*: Resume it from another app server, interrupting the left Turn.
+    *Assert*: The Turn ends as interrupted, the model is not called again, and
+    only that resume says it ended a Turn, not a later one.
+    """
+    # Prepare
+    started, release = asyncio.Event(), asyncio.Event()
+    target_model.mock(
+        side_effect=[
+            backend_contract_gated_mistral_response(
+                "held", started=started, release=release
+            ),
+            backend_contract_mistral_response("resent"),
+        ]
+    )
+    try:
+        turn_id = await _start_turn(vibe_client, session_id, "hello")
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await stop_session(vibe_client, session_id)
+    finally:
+        release.set()
+    calls = target_model.call_count
+    opened = _record_opened_sessions(monkeypatch)
+    resume = SessionResumeParams(session_id=session_id, interrupt_left_turn=True)
+
+    # Do
+    async with _another_client(process_services) as client:
+        await client.request("session/resume", resume)
+        await until_idle(client, session_id)
+        turns = (await read_session(client, session_id)).state.turns or []
+        await stop_session(client, session_id)
+    async with _another_client(process_services) as client:
+        await client.request("session/resume", resume)
+
+    # Assert
+    assert (turns[-1].id, turns[-1].status.value) == (turn_id, "interrupted")
+    assert target_model.call_count == calls
+    assert [session.ended_left_turn for session in opened] == [True, False]
+
+
+@dataclasses.dataclass
+class _AsksTheUser:
+    """A Smart Approve policy that asks the user about each call once let decide."""
+
+    deciding: asyncio.Event
+    asked: int = 0
+
+    async def decide(
+        self, call: GatedCall, rules: RuleOutcome, facts: ConversationFacts
+    ) -> PolicyAnswer:
+        await self.deciding.wait()
+        self.asked += 1
+        return PolicyAnswer(AskUser("held"), None)
+
+    async def settled(self, call: GatedCall, settlement: Settlement) -> None:
+        return None
+
+    def close_session(self, session_id: str) -> None:
+        return None
+
+
+@pytest.fixture(params=[False, True], ids=["ask", "smart-approve"])
+def held_decision(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> tuple[asyncio.Event, _AsksTheUser | None]:
+    """The gate decides an approval only while the event is set; it starts set.
+
+    With Smart Approve, a policy that asks the user holds the decision; without
+    it, the gate's own. Requested before the app server starts.
+    """
+    decide = asyncio.Event()
+    decide.set()
+    if not request.param:
+        decide_approval = ApprovalGate._decide
+
+        async def held(gate: ApprovalGate, approval: OpenApproval) -> object:
+            await decide.wait()
+            return await decide_approval(gate, approval)
+
+        monkeypatch.setattr(ApprovalGate, "_decide", held)
+        return decide, None
+    request.getfixturevalue("smart_approve_default")
+    policy = _AsksTheUser(decide)
+    monkeypatch.setattr(_session_api_path, "smart_approve_policy", lambda **_: policy)
+    return decide, policy
+
+
+@pytest.mark.asyncio
+async def test_a_turn_a_crash_left_waiting_on_an_approval_asks_it_again_on_resume(
+    held_decision: tuple[asyncio.Event, _AsksTheUser | None],
+    vibe_client: AppServerClient,
+    session_id: str,
+    waiting_turn: tuple[str, str],
+    session_folder: Path,
+    workspace: Path,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A Turn waits on an approval when its app server crashes.
+    *Do*: A new app server resumes the Session. Its approval gate asks about the
+        approval again, and the client answers the prompt re-sent to it at once,
+        before the prompt reaches the Session's event stream.
+    *Assert*: No prompt is sent before the gate asks; the one answer is taken,
+        and the same Turn completes with the approved command run once.
+    """
+    # Prepare
+    decide, policy = held_decision
+    turn_id, callback_id = waiting_turn
+    # A crash leaves the Session's files as they are at this point: keep them,
+    # let the app server release the Session, then put them back.
+    crashed = tmp_path / "crashed"
+    shutil.copytree(session_folder, crashed)
+    await stop_session(vibe_client, session_id)
+    shutil.rmtree(session_folder)
+    shutil.copytree(crashed, session_folder)
+    decide.clear()
+    asked = asyncio.Event()
+    shows: list[Callable[[], None]] = []
+    show_approval = SessionApiPath._show_approval
+
+    def hold_show(path: SessionApiPath, session_id: str, callback_id: str) -> None:
+        # The gate holds the prompt's answer already: only the stream is late.
+        shows.append(partial(show_approval, path, session_id, callback_id))
+        asked.set()
+
+    read_open_callbacks = SessionApiPath.read_open_callbacks
+    before_asked: list[PublicCallbackEntry] = []
+    held_open: list[str | None] = []
+
+    async def read_once_asked(path: SessionApiPath) -> list[PublicCallbackEntry]:
+        # The resume reads the open callbacks after the gate asks, before the
+        # prompt reaches the stream.
+        if not decide.is_set():
+            # Open in the Session, but hidden until the gate asks.
+            before_asked.extend(await read_open_callbacks(path))
+            held_open.append(path.callback_tool_call_id(session_id, callback_id))
+            decide.set()
+            await asyncio.wait_for(asked.wait(), timeout=10)
+        return await read_open_callbacks(path)
+
+    monkeypatch.setattr(SessionApiPath, "_show_approval", hold_show)
+    monkeypatch.setattr(SessionApiPath, "read_open_callbacks", read_once_asked)
+
+    # Do
+    async with _another_client(process_services) as client:
+        incoming = client.incoming()
+        try:
+            resumed = SessionResumeResponse.model_validate(
+                await _resume(client, session_id)
+            )
+            request = await _next_message(incoming, ServerRequest, "callback/call")
+            resent = CallbackCallParams.model_validate(request.params).callback
+            await client.respond(
+                request.id, CallbackCallResponse(callback_id=resent.callback_id)
+            )
+            answered = await client.request(
+                "callback/result", _approval(session_id, resent.callback_id, "approve")
+            )
+            for show in shows:
+                show()
+            await until_idle(client, session_id)
+        finally:
+            await incoming.aclose()
+        after = (await read_session(client, session_id)).state
+
+    # Assert
+    assert [(turn.id, turn.status.value) for turn in resumed.state.turns or []] == [
+        (turn_id, "in_progress")
+    ]
+    assert resumed.state.active_callbacks == []
+    assert before_asked == []
+    assert [tool_call_id is not None for tool_call_id in held_open] == [True]
+    assert len(shows) == 1
+    assert (resent.callback_id, resent.turn_id) == (callback_id, turn_id)
+    assert answered["accepted"] is True
+    assert [(turn.id, turn.status.value) for turn in after.turns or []] == [
+        (turn_id, "completed")
+    ]
+    [effect] = [
+        entry for entry in after.history or [] if isinstance(entry, PublicEffectEntry)
+    ]
+    assert isinstance(effect.state, CompletedEffectState)
+    assert (workspace / "note.txt").read_text(encoding="utf-8") == "ran\n"
+    assert policy is None or policy.asked == 2
+
+
+async def _gate_asking_on_resume(
+    session_id: str,
+) -> tuple[
+    UnifiedHarnessBackendAdapter,
+    SessionApiPath,
+    PublicCallbackEntry,
+    asyncio.Task[UserAnswer],
+    list[CallbackResultParams],
+]:
+    """A gated Session whose gate asks about an approval its stream has not
+    shown yet: the adapter, its path, the approval, the gate's wait for the
+    answer, and each answer that went to the Runtime past the gate.
+
+    The path's real ``read_open_callbacks`` runs: only the transport's tree
+    answer, the child's page read and ``commands.ensure_open`` are mocked, so
+    the child absent from ``_states`` is read and reset for real, as a subagent
+    no stream follows yet is.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        ApprovalCallback as ApiApprovalCallback,
+        Page as ApiPage,
+        Session as ApiSession,
+        SessionState as ApiSessionReadState,
+        TreeCallback,
+    )
+    from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+        CallbacksTreeResponse,
+        SessionReadResponse as ApiSessionReadResponse,
+    )
+    from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+        CALLBACK_DETAILS,
+        VibeSessionReadResponse,
+    )
+    from vibe.app_server._approval_prompts import ApprovalPrompts
+    from vibe.app_server._earlier_inputs import EarlierInputs
+    from vibe.app_server._unified_history_projection import approval_call_display
+    from vibe.app_server.approvals._tools import GatedTool, ToolGate
+    from vibe.app_server.approvals.gate import RuleAnswer
+    from vibe.app_server.models import (
+        ApprovalCallbackDetail,
+        ApprovalDecisionType,
+        OpenCallbackState,
+        PublicEntryGenerationStatus,
+    )
+
+    api_callback = ApiApprovalCallback(
+        id="cb-resumed",
+        turn_id="turn-1",
+        tool_call_id="call-1",
+        name="bash",
+        title="Approve bash",
+        input={"command": "echo hi"},
+    )
+    callback = PublicCallbackEntry(
+        id="cb-resumed",
+        session_id=session_id,
+        turn_id="turn-1",
+        created_at=1,
+        updated_at=1,
+        generation_status=PublicEntryGenerationStatus.IN_PROGRESS,
+        callback_id="cb-resumed",
+        title="Approve bash",
+        detail=ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="bash",
+                input={"command": "echo hi"},
+                display=approval_call_display("bash"),
+            ),
+            choices=[ApprovalDecisionType.APPROVE, ApprovalDecisionType.DENY],
+            reason="held",
+        ),
+        state=OpenCallbackState(),
+    )
+    # The stream never shows the prompt here: only the gate knows it asks. The
+    # Runtime's tree holds the approval open in the child Session.
+    tree = CallbacksTreeResponse(
+        session_id="root",
+        callbacks=[
+            TreeCallback(
+                session_id=session_id,
+                parent_session_id="root",
+                agent_path=f"/root/{session_id}",
+                callback=api_callback,
+            )
+        ],
+    )
+    read = ApiSessionReadResponse(
+        state=ApiSessionReadState(
+            session=ApiSession(
+                id=session_id,
+                root_session_id="root",
+                parent_session_id="root",
+                status="running",
+                created_at=1,
+                updated_at=1,
+            ),
+            active_turn_id="turn-1",
+            active_callbacks=[api_callback],
+            history=ApiPage(),
+            turns=ApiPage(),
+        ),
+        last_event_id="1",
+    )
+    extensions = VibeSessionReadResponse(
+        session_id=session_id,
+        last_event_id="1",
+        extensions={
+            CALLBACK_DETAILS: {
+                "cb-resumed": {"openedAt": 1, "choices": ["approve", "deny"]}
+            }
+        },
+    )
+    path = object.__new__(SessionApiPath)
+    path._approvals = ApprovalPrompts(lambda *_: None)
+    path._states = {}
+    # ``__init__`` sets this and the real ``read_open_callbacks`` the helper
+    # runs reads it in ``_read_state_with``. The Session here is not a target
+    # one (``commands.on_target`` is False), so it is never consulted: a
+    # constant generation keeps it inert and deterministic.
+    path._earlier_inputs = EarlierInputs(lambda: 0, byte_cap=WINDOW_MAX_BYTES)
+    commands = Mock()
+    commands.ensure_open = AsyncMock()
+    commands.on_target = False
+    commands.transport = Mock()
+    commands.transport.request = AsyncMock(return_value=tree)
+    path.commands = cast(Any, commands)
+    path._read_page = AsyncMock(return_value=(read, extensions))  # type: ignore[method-assign]
+    sent: list[CallbackResultParams] = []
+
+    async def past_the_gate(params: CallbackResultParams) -> NoReturn:
+        sent.append(params)
+        raise AssertionError("The answer went to the Runtime past the gate")
+
+    adapter = object.__new__(UnifiedHarnessBackendAdapter)
+    adapter._api_path = path
+    path._adapter = adapter
+    adapter._session = cast(
+        Any,
+        SimpleNamespace(
+            session_id="root",
+            cwd=None,
+            workspace=SimpleNamespace(cwd=Path("/work"), roots=()),
+        ),
+    )
+    adapter._events_subscribed = False
+    adapter._closed = False
+    adapter._event_id = 0
+    adapter._callback_releases = set()
+    adapter._open_callbacks = {}
+    adapter._timed_out_callbacks = {}
+    adapter._approval_timeouts = Mock()
+    adapter._record_tool_approval_resolved = Mock()  # type: ignore[method-assign]
+    adapter._send_callback_result = past_the_gate  # type: ignore[method-assign]
+    shown = asyncio.Event()
+    path._approvals.on_shown(lambda *_: shown.set())
+    asked = asyncio.create_task(
+        path._approvals.ask(
+            OpenApproval(
+                callback_id="cb-resumed",
+                session_id=session_id,
+                turn_id="turn-1",
+                tool_call_id="call-1",
+                tool_id="bash",
+                arguments={"command": "echo hi"},
+                builtin=True,
+            ),
+            GatedTool(gate=ToolGate.BUILTIN, route="bash"),
+            RuleAnswer(decision="ask", reason="held"),
+            None,
+        )
+    )
+    await asyncio.wait_for(shown.wait(), 1)
+    return adapter, path, callback, asked, sent
+
+
+def _build_subscribe_snapshot(
+    adapter: UnifiedHarnessBackendAdapter, path: SessionApiPath, states: dict[str, Any]
+) -> None:
+    """Run the path's real subscribe snapshot over ``states``, the states its
+    streams follow; only what the snapshot seeds besides its callbacks is mocked.
+    """
+    path._states = states
+    path._root_has_older = False
+    path._runtime_state = Mock()  # type: ignore[method-assign]
+    path._read_response = Mock()  # type: ignore[method-assign]
+    path._child_public_state = Mock()  # type: ignore[method-assign]
+    adapter._child_states = {}
+    adapter._callback_inputs = {}
+    for seeded in (
+        "_publish_startup_notices",
+        "_seed_tool_telemetry",
+        "_seed_artifact_effects",
+        "_seed_stats",
+        "_track_context_tokens",
+        "_state_with_child_summaries",
+    ):
+        setattr(adapter, seeded, Mock())
+    path._build_subscribe_snapshot_locked(Mock(), 0)
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_subagents_asked_approval_takes_its_first_answer_at_the_gate() -> (
+    None
+):
+    """*Prepare*: A resumed Session's gate asks about a subagent's approval; the
+        stream follows no subagent yet, so the read takes its details itself.
+    *Do*: Re-send the open callbacks, take the subscribe snapshot of the
+        followed states, which hold no subagent, and answer the approval at once.
+    *Assert*: The gate takes the one answer; nothing reaches the Runtime past it.
+    """
+    # Prepare
+    adapter, path, callback, asked, sent = await _gate_asking_on_resume("child-1")
+    assert "child-1" not in path._states
+
+    try:
+        # Do
+        resent = await adapter.read_open_callbacks()
+        _build_subscribe_snapshot(adapter, path, {})
+        answered = await adapter.respond_to_callback(
+            _approval("child-1", callback.callback_id, "approve")
+        )
+
+        # Assert
+        assert resent == [callback]
+        assert answered.response.accepted is True
+        assert sent == []
+        assert (await asyncio.wait_for(asked, 1)).choice == "approve"
+        adapter._record_tool_approval_resolved.assert_called_once()  # type: ignore[attr-defined]
+    finally:
+        asked.cancel()
+        await asyncio.gather(asked, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [True, False], ids=["closed", "forgotten"])
+async def test_a_subscribe_snapshot_holds_no_approval_closed_since_it_was_re_sent(
+    closed: bool,
+) -> None:
+    """*Prepare*: A resumed Session re-sends a subagent's approval its gate asks
+        about.
+    *Do*: Close the Session or let the Runtime close the approval, then take
+        the subscribe snapshot of the followed states, which hold no subagent.
+    *Assert*: The approval is no longer held, and an answer grants nothing.
+    """
+    # Prepare
+    adapter, path, callback, asked, _sent = await _gate_asking_on_resume("child-1")
+    try:
+        await adapter.read_open_callbacks()
+
+        # Do
+        if closed:
+            adapter._closed = True
+        else:
+            path._approvals.forget(callback.callback_id)  # type: ignore[union-attr]
+        _build_subscribe_snapshot(adapter, path, {})
+
+        # Assert
+        assert adapter._open_callbacks == {}
+        assert (
+            adapter._approval_answer(
+                _approval("child-1", callback.callback_id, "approve")
+            )
+            is None
+        )
+        assert not asked.done()
+    finally:
+        asked.cancel()
+        await asyncio.gather(asked, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_subscribe_snapshot_holds_its_own_version_of_a_re_sent_approval() -> (
+    None
+):
+    """*Prepare*: A resumed Session re-sends a subagent's approval its gate asks
+        about.
+    *Do*: Take the subscribe snapshot of a stream that now follows the subagent
+        and holds the approval with other choices and reason.
+    *Assert*: The snapshot's approval is held: its choices check the answer.
+    """
+    from vibe.app_server.models import ApprovalCallbackDetail, ApprovalDecisionType
+
+    # Prepare
+    adapter, path, callback, asked, sent = await _gate_asking_on_resume("child-1")
+    assert isinstance(callback.detail, ApprovalCallbackDetail)
+    newer = callback.model_copy(
+        update={
+            "detail": callback.detail.model_copy(
+                update={"choices": [ApprovalDecisionType.DENY], "reason": "newer"}
+            )
+        }
+    )
+    followed = SimpleNamespace(
+        open_callback_entries=lambda: [newer.model_dump(mode="json", by_alias=True)]
+    )
+    try:
+        await adapter.read_open_callbacks()
+
+        # Do
+        _build_subscribe_snapshot(adapter, path, {"child-1": followed})
+        with pytest.raises(SessionBackendError) as refused:
+            await adapter.respond_to_callback(
+                _approval("child-1", callback.callback_id, "approve")
+            )
+
+        # Assert
+        [held] = adapter._open_callbacks.values()
+        assert (held.session_id, held.id) == ("child-1", callback.id)
+        assert isinstance(held.detail, ApprovalCallbackDetail)
+        assert (held.detail.choices, held.detail.reason) == (
+            [ApprovalDecisionType.DENY],
+            "newer",
+        )
+        assert refused.value.code is ProtocolErrorCode.INVALID_PARAMS
+        assert sent == []
+        assert not asked.done()
+    finally:
+        asked.cancel()
+        await asyncio.gather(asked, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", ["root", "child-1"], ids=["root", "subagent"])
+async def test_a_subscribe_snapshot_drops_an_approval_its_followed_state_misses(
+    session_id: str,
+) -> None:
+    """*Prepare*: A resumed Session re-sends an approval its gate still shows.
+    *Do*: Take the subscribe snapshot of a stream that now follows the Session,
+        whose fresh read no longer holds the approval open.
+    *Assert*: The approval is no longer held, and no user work waits.
+    """
+    from vibe.app_server._session_api_session import ApiSessionState
+
+    # Prepare
+    adapter, path, callback, asked, _sent = await _gate_asking_on_resume(session_id)
+    read, extensions = cast(AsyncMock, path._read_page).return_value
+    missed = read.model_copy(
+        update={"state": read.state.model_copy(update={"active_callbacks": []})}
+    )
+    followed = ApiSessionState(
+        session_id,
+        (),
+        approvals=path._approvals,
+        inputs_from_history=False,
+        root=session_id == "root",
+    )
+    followed.reset(missed, extensions)
+    adapter._prompt_queue = None
+    adapter._session.turn_queue = SimpleNamespace(items=[], paused=False)  # type: ignore[attr-defined]
+    try:
+        await adapter.read_open_callbacks()
+        assert path._approvals is not None
+        assert path._approvals.shown(callback.callback_id) is not None
+
+        # Do
+        _build_subscribe_snapshot(adapter, path, {session_id: followed})
+
+        # Assert
+        assert adapter._open_callbacks == {}
+        assert adapter._user_work_waiting() is False
+        assert not asked.done()
+    finally:
+        asked.cancel()
+        await asyncio.gather(asked, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [True, False], ids=["closed", "resolved"])
+async def test_a_session_closed_while_its_callbacks_are_re_sent_holds_none_again(
+    closed: bool,
+) -> None:
+    """*Prepare*: A gated Session re-sends its open callbacks; its read waits
+        on a callback release in flight.
+    *Do*: Close the Session or resolve its approval while the read waits, then
+        let the release end.
+    *Assert*: No approval is held again, and an answer grants nothing.
+    """
+    # Prepare
+    adapter, path, callback, asked, _sent = await _gate_asking_on_resume("child-1")
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def held_release() -> None:
+        waiting.set()
+        await release.wait()
+
+    adapter._await_callback_releases = held_release  # type: ignore[method-assign]
+    reading = asyncio.create_task(adapter.read_open_callbacks())
+    await asyncio.wait_for(waiting.wait(), 1)
+
+    # Do
+    if closed:
+        adapter._closed = True
+    else:
+        assert path._approvals is not None
+        path._approvals.forget(callback.callback_id)
+    release.set()
+    await asyncio.wait_for(reading, 1)
+
+    # Assert
+    assert adapter._open_callbacks == {}
+    assert (
+        adapter._approval_answer(_approval("child-1", callback.callback_id, "approve"))
+        is None
+    )
+    assert not asked.done()
+    asked.cancel()
+    await asyncio.gather(asked, return_exceptions=True)
+
+
 def _record_opened_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> list[TargetRuntimeSession]:
@@ -3505,8 +4473,8 @@ def reviewer_agent_active(config_dir: Path) -> None:
 async def test_the_agent_a_session_runs_survives_a_move(
     vibe_client: AppServerClient, session_id: str, other_folder: Path
 ) -> None:
-    """The new folder's own default agent does not replace it: a target
-    Session keeps the instructions and tools it started with.
+    """The new folder's own default agent does not replace the agent a target
+    Session runs.
     """
     # Prepare
     (other_folder / ".vibe").mkdir(exist_ok=True)
@@ -3634,16 +4602,15 @@ async def test_a_model_picked_after_a_move_before_the_first_prompt_runs_it(
 
 
 @pytest.mark.asyncio
-async def test_a_session_saved_without_its_folder_is_not_moved(
+async def test_a_session_saved_without_its_folder_can_move_and_runs_there(
     vibe_client: AppServerClient,
     session_id: str,
-    workspace: Path,
     other_folder: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """As every target Session saved before moves were supported."""
+    """A target Session saved without its folder accepts a folder assignment and runs there."""
     # Prepare
     started_with = _target_session_store._agent_config
 
@@ -3656,18 +4623,24 @@ async def test_a_session_saved_without_its_folder_is_not_moved(
     await _run_turn(vibe_client, session_id, "hi")
 
     # Do
-    error = await refused(
-        vibe_client.request(
-            "session/relocate",
-            SessionRelocateParams(session_id=session_id, cwd=str(other_folder)),
-        )
+    await _relocate(vibe_client, session_id, other_folder)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "read_file",
+                {"path": "only-here.txt"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
     )
+    await _run_turn(vibe_client, session_id, "read it")
 
     # Assert
     read = await read_session(vibe_client, session_id)
-    assert error.code is ProtocolErrorCode.NOT_IMPLEMENTED
-    assert error.data == {"reason": TARGET_RUNTIME_UNSUPPORTED}
-    assert read.state.session.cwd == str(workspace)
+    assert read.state.session.cwd == str(other_folder)
+    sent = json.dumps(json.loads(target_model.calls.last.request.content)["messages"])
+    assert "found it" in sent
 
 
 @pytest.mark.asyncio
@@ -3902,6 +4875,82 @@ async def test_a_move_writes_the_new_folders_compaction_window(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_on_other_provider", "finished_turn")
+async def test_a_move_to_a_folder_whose_model_runs_on_another_provider_moves_its_key(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """The new folder maps the Session's model to another provider: the move
+    writes that provider, and the Session calls it with that provider's key.
+    """
+    # Prepare
+    (other_folder / ".vibe").mkdir(exist_ok=True)
+    (other_folder / ".vibe" / "config.toml").write_text(
+        tomli_w.dumps({
+            "models": [
+                {"name": "other-model", "provider": "other", "alias": "devstral-latest"}
+            ]
+        }),
+        encoding="utf-8",
+    )
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+
+    # Do
+    await _relocate(vibe_client, session_id, other_folder)
+    await _run_turn(vibe_client, session_id, "again")
+
+    # Assert
+    assert _sent_model(target_model) == "other-model"
+    headers = target_model.calls.last.request.headers
+    assert headers["authorization"] == "Bearer other-key"
+    assert (session_folder / "target" / "provider").read_text() == "other"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_on_other_provider", "finished_turn")
+async def test_a_closed_move_to_a_folder_whose_model_runs_on_another_provider_moves_its_key(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """A closed Session moves as an open one does: it reopens on the new
+    folder's provider, with that provider's key.
+    """
+    # Prepare
+    await stop_session(vibe_client, session_id)
+    (other_folder / ".vibe").mkdir(exist_ok=True)
+    (other_folder / ".vibe" / "config.toml").write_text(
+        tomli_w.dumps({
+            "models": [
+                {"name": "other-model", "provider": "other", "alias": "devstral-latest"}
+            ]
+        }),
+        encoding="utf-8",
+    )
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+
+    # Do
+    async with _another_client(process_services) as client:
+        await _relocate(client, session_id, other_folder)
+        await _resume(client, session_id)
+        await _run_turn(client, session_id, "again")
+
+    # Assert
+    assert _sent_model(target_model) == "other-model"
+    headers = target_model.calls.last.request.headers
+    assert headers["authorization"] == "Bearer other-key"
+    assert (session_folder / "target" / "provider").read_text() == "other"
+
+
+@pytest.mark.asyncio
 async def test_a_move_before_the_first_message_shows_from_that_message(
     vibe_client: AppServerClient,
     session_id: str,
@@ -4000,6 +5049,93 @@ async def test_a_closed_session_moves_and_reopens_in_another_app_server(
     assert "found it" in sent
     assert "Answer like a pirate." in _system_prompt(target_model)
     assert target_model.calls.last.request.headers.get("authorization")
+
+
+async def _move(
+    client: AppServerClient,
+    session_id: str,
+    project: SessionMoveToLocalProject | SessionMoveToNoProject,
+) -> SessionMoveResponse:
+    return SessionMoveResponse.model_validate(
+        await client.request(
+            "session/move", SessionMoveParams(session_id=session_id, project=project)
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("finished_turn")
+async def test_a_session_moves_to_a_project_and_its_next_turn_runs_there(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """As a client moves a Session to a project: it runs in the project's
+    folder, with its instructions, and is stamped with the project.
+    """
+    # Prepare
+    project = LocalProjectStore().create(name="other", root_path=other_folder)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "read_file",
+                {"path": str(other_folder / "only-here.txt")},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    moved = await _move(
+        vibe_client, session_id, SessionMoveToLocalProject(id=project.id)
+    )
+    prompts = await _run_answering(vibe_client, session_id, "read it", "deny")
+
+    # Assert
+    assert prompts == []
+    assert moved.state.session.cwd == str(other_folder)
+    assert moved.state.session.project == PublicSessionProject(
+        kind="local", id=project.id
+    )
+    assert _meta(session_folder)["project"]["id"] == project.id
+    assert "Answer like a pirate." in _system_prompt(target_model)
+    sent = json.dumps(json.loads(target_model.calls.last.request.content)["messages"])
+    assert "found it" in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("finished_turn")
+async def test_a_closed_session_moves_out_of_its_project_and_reopens_there(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    workspace: Path,
+    process_services: ProcessServices,
+) -> None:
+    """As a client moves a Session it shows but has not open out of any
+    project: it gets a scratch folder of its own, where it reopens.
+    """
+    # Prepare
+    await stop_session(vibe_client, session_id)
+
+    # Do
+    async with _another_client(process_services) as client:
+        moved = await _move(client, session_id, SessionMoveToNoProject())
+        await _resume(client, session_id)
+        read = await read_session(client, session_id)
+
+    # Assert
+    assert moved.state.session.project == PublicSessionProject(kind="none")
+    assert moved.state.session.cwd not in (None, str(workspace))
+    assert read.state.session.cwd == moved.state.session.cwd
+    assert _meta(session_folder)["runtime"] == "target"
+    assert _meta(session_folder)["environment"]["working_directory"] == (
+        moved.state.session.cwd
+    )
 
 
 @pytest.mark.asyncio
@@ -4746,98 +5882,204 @@ async def test_a_resume_in_the_same_app_server_keeps_an_unchanged_turn_limit(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("max_turns", [None, 2], ids=["lifted", "changed"])
-async def test_a_resume_in_the_same_app_server_that_changes_the_turn_limit_is_refused(
+@pytest.mark.parametrize(
+    ("initial", "resumed", "calls", "stop"),
+    [(1, None, 2, None), (1, 2, 2, None), (None, 1, 1, PublicTurnStopReason.LIMIT)],
+    ids=["lifted", "raised", "tightened"],
+)
+async def test_a_resume_in_the_same_app_server_applies_a_new_turn_limit(
     vibe_client: AppServerClient,
     workspace: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
-    max_turns: int | None,
+    initial: int | None,
+    resumed: int | None,
+    calls: int,
+    stop: PublicTurnStopReason | None,
 ) -> None:
-    """The open Session is still bound, with the limit it started with."""
+    """Resuming a bound Session with another turn limit updates the live limit."""
     # Prepare
-    session_id = await _start_with_turn_limit(vibe_client, workspace, 1)
+    session_id = await _start_with_turn_limit(vibe_client, workspace, initial)
     target_model.mock(return_value=backend_contract_mistral_response("Done"))
     await _run_turn(vibe_client, session_id, "hi")
+    _two_calls(target_model, backend_contract_mistral_response)
+    before = target_model.call_count
 
     # Do
-    error = await refused(
-        _resume_with_turn_limit(vibe_client, session_id, workspace, max_turns)
-    )
+    await _resume_with_turn_limit(vibe_client, session_id, workspace, resumed)
+    await _run_turn(vibe_client, session_id, "run it")
 
     # Assert
-    assert error.code is ProtocolErrorCode.NOT_IMPLEMENTED
-    assert error.data == {"reason": TARGET_RUNTIME_UNSUPPORTED}
+    assert target_model.call_count - before == calls
+    assert await _last_turn_stop(vibe_client, session_id) == ("completed", stop)
 
 
 @pytest.mark.asyncio
-async def test_a_resume_after_another_session_took_the_connection_keeps_the_refusal(
+async def test_a_resume_after_another_session_took_the_connection_applies_the_new_limit(
     vibe_client: AppServerClient,
     workspace: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    """Starting another Session closes the first one's view, not its binding."""
+    """Starting another Session leaves the first bound; resuming it updates its limit."""
     # Prepare
     session_id = await _start_with_turn_limit(vibe_client, workspace, 1)
     target_model.mock(return_value=backend_contract_mistral_response("Done"))
     await _run_turn(vibe_client, session_id, "hi")
     await _start_with_turn_limit(vibe_client, workspace, None)
+    _two_calls(target_model, backend_contract_mistral_response)
+    before = target_model.call_count
 
     # Do
-    error = await refused(
-        _resume_with_turn_limit(vibe_client, session_id, workspace, None)
-    )
+    await _resume_with_turn_limit(vibe_client, session_id, workspace, None)
+    await _run_turn(vibe_client, session_id, "run it")
 
     # Assert
-    assert error.code is ProtocolErrorCode.NOT_IMPLEMENTED
-    assert error.data == {"reason": TARGET_RUNTIME_UNSUPPORTED}
+    assert target_model.call_count - before == 2
+    assert await _last_turn_stop(vibe_client, session_id) == ("completed", None)
 
 
 @pytest.mark.asyncio
-async def test_a_session_still_starting_keeps_its_bound_turn_limit(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("initial", "updated", "calls", "stop"),
+    [(None, 1, 1, PublicTurnStopReason.LIMIT), (1, 2, 2, None), (1, 0, 2, None)],
+    ids=["tightened", "raised", "lifted"],
+)
+@pytest.mark.parametrize("started", [False, True], ids=["unstarted", "started"])
+async def test_updating_max_turns_on_an_open_session_applies_the_new_limit(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    initial: int | None,
+    updated: int,
+    calls: int,
+    stop: PublicTurnStopReason | None,
+    started: bool,
 ) -> None:
-    """A start binds before the manager lists the Session: another open in
-    between must not drop the limit it bound.
-    """
+    """``session/settings/update`` changes the turn limit of an open target Session."""
     # Prepare
-    store = _target_session_store.TargetSessionStore(AsyncMock(), tmp_path)
-    store._open["starting"] = _target_session_store._OpenState(
-        owner=object(), workspace=tmp_path, turn_limit=1, context=AsyncMock()
-    )
-    store._bound["starting"] = _target_session_store._BoundConfig(
-        turn_limit=1, has_credentials=False
-    )
+    session_id = await _start_with_turn_limit(vibe_client, workspace, initial)
+    if started:
+        target_model.mock(return_value=backend_contract_mistral_response("Done"))
+        await _run_turn(vibe_client, session_id, "hi")
+    _two_calls(target_model, backend_contract_mistral_response)
+    before = target_model.call_count
 
     # Do
-    try:
-        store._refuse_turn_limit_change("other", None)
-        with pytest.raises(SessionBackendError) as refusal:
-            store._refuse_turn_limit_change("starting", None)
-    finally:
-        await store.close()
+    await vibe_client.request(
+        "session/settings/update",
+        SessionSettingsUpdateParams(session_id=session_id, max_turns=updated),
+    )
+    await _run_turn(vibe_client, session_id, "run it")
 
     # Assert
-    assert refusal.value.data == {"reason": TARGET_RUNTIME_UNSUPPORTED}
+    assert target_model.call_count - before == calls
+    assert await _last_turn_stop(vibe_client, session_id) == ("completed", stop)
 
 
 @pytest.mark.asyncio
-async def test_a_turn_limit_change_on_an_open_session_is_refused(
-    vibe_client: AppServerClient, session_id: str
+async def test_updating_max_turns_on_a_stacked_open_persists_after_it_closes(
+    vibe_client: AppServerClient,
+    process_services: ProcessServices,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    """The target runtime cannot change the limit of a Session it runs."""
-    # Do
-    error = await refused(
-        vibe_client.request(
-            "session/settings/update",
-            SessionSettingsUpdateParams(session_id=session_id, max_turns=3),
-        )
+    """Closing a stacked open of the same Session keeps an updated turn limit."""
+    # Prepare
+    session_id = await _start_with_turn_limit(vibe_client, workspace, 1)
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "hi")
+    store = next(
+        host._store
+        for host in process_services.target_runtimes._hosts.values()
+        if host._store is not None
     )
+    stacked_obs = _target_session_store.TargetObservationQueue()
+    store._open_stack[session_id].append(
+        dataclasses.replace(store._open_stack[session_id][-1], observations=stacked_obs)
+    )
+    _two_calls(target_model, backend_contract_mistral_response)
+    before = target_model.call_count
+
+    # Do
+    await vibe_client.request(
+        "session/settings/update",
+        SessionSettingsUpdateParams(session_id=session_id, max_turns=2),
+    )
+    store._pop_open_record(session_id, stacked_obs)
+    await _run_turn(vibe_client, session_id, "run it")
 
     # Assert
-    assert error.code is ProtocolErrorCode.NOT_IMPLEMENTED
-    assert error.data == {"reason": TARGET_RUNTIME_UNSUPPORTED}
+    assert target_model.call_count - before == 2
+    assert await _last_turn_stop(vibe_client, session_id) == ("completed", None)
+
+
+@pytest.mark.asyncio
+async def test_resuming_with_a_new_turn_limit_updates_stacked_opens(
+    vibe_client: AppServerClient,
+    process_services: ProcessServices,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """Closing a resumed view of an already-open Session keeps its new turn limit."""
+    # Prepare
+    session_id = await _start_with_turn_limit(vibe_client, workspace, 1)
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "hi")
+    store = next(
+        host._store
+        for host in process_services.target_runtimes._hosts.values()
+        if host._store is not None
+    )
+    older_obs = _target_session_store.TargetObservationQueue()
+    store._open_stack[session_id].insert(
+        0,
+        dataclasses.replace(store._open_stack[session_id][-1], observations=older_obs),
+    )
+
+    # Do
+    await _resume_with_turn_limit(vibe_client, session_id, workspace, max_turns=2)
+    await stop_session(vibe_client, session_id)
+
+    # Assert
+    assert store.turn_limit(session_id) == 2
+    store._pop_open_record(session_id, older_obs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_on_other_provider")
+async def test_provider_switch_applies_the_current_turn_limit(
+    vibe_client: AppServerClient,
+    process_services: ProcessServices,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A model write that switches providers also writes ``max_iterations``."""
+    # Prepare
+    session_id = await _start_with_turn_limit(vibe_client, workspace, 1)
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "hi")
+    store = next(
+        host._store
+        for host in process_services.target_runtimes._hosts.values()
+        if host._store is not None
+    )
+    store.set_turn_limit(session_id, 2)
+    _two_calls(target_model, backend_contract_mistral_response)
+    before = target_model.call_count
+
+    # Do
+    picked = await _pick_model(vibe_client, session_id, "alternate", session_only=True)
+    await _run_turn(vibe_client, session_id, "run it")
+
+    # Assert
+    assert picked.status == RuntimeMutationStatus.APPLIED
+    assert target_model.call_count - before == 2
+    assert await _last_turn_stop(vibe_client, session_id) == ("completed", None)
 
 
 @pytest.mark.asyncio
@@ -4908,6 +6150,327 @@ async def test_a_prompt_queued_while_a_turn_runs_waits_then_starts(
     texts = _texts(await read_session(vibe_client, session_id))
     assert "while busy" in texts
     assert "queued answer" in texts
+
+
+async def _wait_queue_empty(client: AppServerClient, session_id: str) -> None:
+    for _ in range(50):
+        current = TurnQueueReadResponse.model_validate(
+            await client.request(
+                "session/turn/queue/read", TurnQueueReadParams(session_id=session_id)
+            )
+        )
+        if not current.queue.items:
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail("Queue did not drain")
+
+
+async def _enqueue_and_run(client: AppServerClient, session_id: str, text: str) -> None:
+    incoming = client.incoming()
+    try:
+        await _enqueue(client, session_id, text)
+        await _next_message(incoming, Notification, "turn/started")
+    finally:
+        await incoming.aclose()
+    await until_idle(client, session_id)
+
+
+@pytest.mark.asyncio
+async def test_a_standalone_context_entry_queued_while_busy_reaches_the_next_turn(
+    seeing_model: None,
+    vibe_client: AppServerClient,
+    session_id: str,
+    workspace: Path,
+    waiting_turn: tuple[str, str],
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A standalone context entry (with text and a workspace image) queued while busy drains into the next Turn."""
+    _, callback_id = waiting_turn
+    target_model.mock(
+        side_effect=[
+            backend_contract_mistral_response("Done"),
+            backend_contract_mistral_response("Saw the context"),
+        ]
+    )
+    image = workspace / "ctx-shot.png"
+    image.write_bytes(_PNG)
+
+    queued = TurnEnqueueResponse.model_validate(
+        await vibe_client.request(
+            "session/turn/enqueue",
+            TurnEnqueueParams.model_validate({
+                "sessionId": session_id,
+                "entries": [
+                    {
+                        "role": "context",
+                        "content": [
+                            {"type": "text", "text": "remember zebra-42"},
+                            {
+                                "type": "image",
+                                "uri": str(image),
+                                "mediaType": "image/png",
+                            },
+                        ],
+                    }
+                ],
+            }),
+        )
+    )
+    queue_state = TurnQueueReadResponse.model_validate(
+        await vibe_client.request(
+            "session/turn/queue/read", TurnQueueReadParams(session_id=session_id)
+        )
+    )
+    await vibe_client.request(
+        "callback/result", _approval(session_id, callback_id, "approve")
+    )
+    await until_idle(vibe_client, session_id)
+    await _wait_queue_empty(vibe_client, session_id)
+    await _enqueue_and_run(vibe_client, session_id, "what was in context?")
+
+    assert queued.waits is True
+    assert [item.id for item in queue_state.queue.items] == [queued.queue_item_id]
+    assert "remember zebra-42" in target_model.calls[-1].request.content.decode()
+    assert _sent_images(target_model) == [_PNG_DATA_URL]
+
+
+@pytest.mark.asyncio
+async def test_a_context_entry_paired_with_a_user_prompt_reaches_the_turn(
+    vibe_client: AppServerClient,
+    session_id: str,
+    waiting_turn: tuple[str, str],
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A plain context entry queued ahead of a user prompt reaches that Turn."""
+    # Prepare
+    _, callback_id = waiting_turn
+    target_model.mock(
+        side_effect=[
+            backend_contract_mistral_response("Done"),
+            backend_contract_mistral_response("Paired answer"),
+        ]
+    )
+
+    # Do
+    incoming = vibe_client.incoming()
+    try:
+        queued = TurnEnqueueResponse.model_validate(
+            await vibe_client.request(
+                "session/turn/enqueue",
+                TurnEnqueueParams(
+                    session_id=session_id,
+                    entries=[
+                        TurnContextInputEntry(
+                            content=[
+                                SessionTextContentBlock(text="paired context note")
+                            ]
+                        ),
+                        TurnUserInputEntry(
+                            content=[SessionTextContentBlock(text="paired prompt")]
+                        ),
+                    ],
+                ),
+            )
+        )
+        await vibe_client.request(
+            "callback/result", _approval(session_id, callback_id, "approve")
+        )
+        await _next_message(incoming, Notification, "turn/started")
+    finally:
+        await incoming.aclose()
+    await until_idle(vibe_client, session_id)
+
+    # Assert
+    assert queued.waits is True
+    last_request = json.loads(target_model.calls[-1].request.content)
+    payload = json.dumps(last_request)
+    assert "paired context note" in payload
+    assert "paired prompt" in payload
+
+
+@pytest.mark.asyncio
+async def test_a_queued_context_entry_can_be_edited_replaced_and_resumed(
+    vibe_client: AppServerClient,
+    session_id: str,
+    waiting_turn: tuple[str, str],
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """Queued context entries support edit, replace, and resume on target Sessions."""
+    # Prepare
+    turn_id, _ = waiting_turn
+    target_model.mock(
+        return_value=backend_contract_mistral_response("Saw replaced context")
+    )
+
+    # Do
+    queued = TurnEnqueueResponse.model_validate(
+        await vibe_client.request(
+            "session/turn/enqueue",
+            TurnEnqueueParams(
+                session_id=session_id,
+                entries=[
+                    TurnContextInputEntry(
+                        content=[SessionTextContentBlock(text="original context")]
+                    )
+                ],
+            ),
+        )
+    )
+    assert queued.queue_item_id is not None
+    edit_id = uuid.uuid4()
+    TurnQueueEditStartResponse.model_validate(
+        await vibe_client.request(
+            "session/turn/queue/edit/start",
+            TurnQueueEditStartParams(
+                session_id=session_id,
+                queue_item_id=queued.queue_item_id,
+                edit_id=edit_id,
+            ),
+        )
+    )
+    saved = TurnQueueEditSaveResponse.model_validate(
+        await vibe_client.request(
+            "session/turn/queue/edit/save",
+            TurnQueueEditSaveParams(
+                idempotency_key="save-ctx-1",
+                session_id=session_id,
+                queue_item_id=queued.queue_item_id,
+                edit_id=edit_id,
+                entries=[
+                    TurnContextInputEntry(
+                        content=[SessionTextContentBlock(text="edited context")]
+                    )
+                ],
+            ),
+        )
+    )
+    replaced = TurnQueueReplaceResponse.model_validate(
+        await vibe_client.request(
+            "session/turn/queue/replace",
+            TurnQueueReplaceParams(
+                session_id=session_id,
+                queue_item_id=saved.queue_item_id,
+                entries=[
+                    TurnContextInputEntry(
+                        content=[SessionTextContentBlock(text="replaced context")]
+                    )
+                ],
+            ),
+        )
+    )
+    assert replaced.queue_item_id is not None
+    # Interrupting the running Turn pauses the queue so we can resume it.
+    await vibe_client.request(
+        "turn/interrupt",
+        TurnInterruptParams(session_id=session_id, expected_turn_id=turn_id),
+    )
+    await until_idle(vibe_client, session_id)
+    paused_queue = TurnQueueReadResponse.model_validate(
+        await vibe_client.request(
+            "session/turn/queue/read", TurnQueueReadParams(session_id=session_id)
+        )
+    )
+    assert paused_queue.queue.paused is True
+    assert len(paused_queue.queue.items) == 1
+    TurnQueueResumeResponse.model_validate(
+        await vibe_client.request(
+            "session/turn/queue/resume", TurnQueueResumeParams(session_id=session_id)
+        )
+    )
+    await _wait_queue_empty(vibe_client, session_id)
+    await _enqueue_and_run(vibe_client, session_id, "what context did you get?")
+
+    # Assert
+    last_request = json.loads(target_model.calls[-1].request.content)
+    payload = json.dumps(last_request)
+    assert "replaced context" in payload
+    assert "original context" not in payload
+    assert "edited context" not in payload
+
+
+@pytest.mark.asyncio
+async def test_a_queued_prompt_with_plain_context_and_invoked_skill_delivers_both(
+    vibe_client: AppServerClient,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A queued prompt carrying plain context and an invoked skill delivers both."""
+    # Prepare
+    skill_file = config_dir / "skills" / "demo" / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    skill_file.write_text(
+        "---\nname: demo\ndescription: Demo skill\n---\nFollow demo-skill-body.\n",
+        encoding="utf-8",
+    )
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    started = SessionStartResponse.model_validate(
+        await vibe_client.request("session/start", SessionStartParams())
+    )
+    sid = started.state.session.id
+
+    # Do
+    incoming = vibe_client.incoming()
+    try:
+        await vibe_client.request(
+            "session/turn/enqueue",
+            TurnEnqueueParams(
+                session_id=sid,
+                entries=[
+                    TurnContextInputEntry(
+                        content=[SessionTextContentBlock(text="extra plain context")]
+                    ),
+                    TurnUserInputEntry(
+                        content=[SessionTextContentBlock(text="/demo run")]
+                    ),
+                ],
+            ),
+        )
+        await _next_message(incoming, Notification, "turn/started")
+    finally:
+        await incoming.aclose()
+    await until_idle(vibe_client, sid)
+
+    # Assert
+    last_request = json.loads(target_model.calls[-1].request.content)
+    payload = json.dumps(last_request)
+    assert "extra plain context" in payload
+    assert "Follow demo-skill-body." in payload
+
+
+@pytest.mark.asyncio
+async def test_a_queued_context_entry_with_a_disallowed_image_file_is_refused_at_enqueue(
+    seeing_model: None, vibe_client: AppServerClient, session_id: str, tmp_path: Path
+) -> None:
+    """A queued context entry pointing to an image outside the workspace is refused up-front."""
+    outside = tmp_path / "outside-ctx.png"
+    outside.write_bytes(_PNG)
+
+    error = await refused(
+        vibe_client.request(
+            "session/turn/enqueue",
+            TurnEnqueueParams.model_validate({
+                "sessionId": session_id,
+                "entries": [
+                    {
+                        "role": "context",
+                        "content": [
+                            {
+                                "type": "image",
+                                "uri": str(outside),
+                                "mediaType": "image/png",
+                            }
+                        ],
+                    }
+                ],
+            }),
+        )
+    )
+
+    assert error.code is ProtocolErrorCode.INVALID_PARAMS
 
 
 @pytest.mark.asyncio
@@ -6095,6 +7658,1296 @@ async def test_an_approval_names_the_runtimes_tool_as_on_local(
     }
 
 
+@pytest.mark.asyncio
+async def test_allowlisted_target_call_runs_without_ever_attaching_a_client(
+    config_dir: Path,
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    # Prepare: the real host opens the Session; no client or subscription exists.
+    command = "echo unattended-marker"
+    _set_bash(config_dir, allowlist_extra=[command])
+    target_model.mock(
+        side_effect=[
+            _bash_call(backend_contract_mistral_response, command),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    process = HarnessProcess(services=process_services)
+    host = process.create_session_backend_host(FakeSessionBackendServices())
+    try:
+        opened = await host.start(
+            SessionStartParams(agent_config=AgentConfig(cwd=str(workspace)))
+        )
+        backend = opened.backend
+
+        # Do
+        await backend.start_turn(
+            TurnStartParams(
+                session_id=backend.session_id,
+                message=[TextContentBlock(text="write it")],
+            )
+        )
+        async with asyncio.timeout(5):
+            while True:
+                read = await backend.read(
+                    SessionReadParams(session_id=backend.session_id)
+                )
+                if (
+                    read.state.latest_turn is not None
+                    and read.state.latest_turn.status != PublicTurnStatus.IN_PROGRESS
+                ):
+                    break
+                await asyncio.sleep(0.02)
+
+        # Assert: the tool actually executed once and its approval closed.
+        [effect] = [
+            entry
+            for entry in read.state.history or []
+            if isinstance(entry, PublicEffectEntry)
+        ]
+        assert isinstance(effect.state, CompletedEffectState)
+        assert effect.state.output_text == "unattended-marker\n"
+        assert read.state.latest_turn is not None
+        assert read.state.latest_turn.status == PublicTurnStatus.COMPLETED
+        assert read.state.active_callbacks == []
+        assert target_model.call_count == 2
+    finally:
+        await host.shutdown()
+        await process.close()
+
+
+@asynccontextmanager
+async def _unattended_host(
+    process_services: ProcessServices,
+) -> AsyncIterator[SessionBackendHost]:
+    process = HarnessProcess(services=process_services)
+    host = process.create_session_backend_host(FakeSessionBackendServices())
+    try:
+        yield host
+    finally:
+        await host.shutdown()
+        await process.close()
+
+
+async def _unattended_turn(backend: SessionBackend, text: str = "run it") -> None:
+    result = await backend.start_turn(
+        TurnStartParams(
+            session_id=backend.session_id, message=[TextContentBlock(text=text)]
+        )
+    )
+    if result.after_response is not None:
+        result.after_response()
+
+
+async def _unattended_idle(backend: SessionBackend) -> SessionReadResponse:
+    async with asyncio.timeout(5):
+        while True:
+            read = await backend.read(SessionReadParams(session_id=backend.session_id))
+            if (
+                read.state.latest_turn is not None
+                and read.state.latest_turn.status != PublicTurnStatus.IN_PROGRESS
+            ):
+                return read
+            await asyncio.sleep(0.02)
+
+
+async def _unattended_prompt(backend: SessionBackend) -> PublicCallbackEntry:
+    async with asyncio.timeout(5):
+        while True:
+            read = await backend.read(SessionReadParams(session_id=backend.session_id))
+            if read.state.active_callbacks:
+                [callback] = read.state.active_callbacks
+                return callback
+            await asyncio.sleep(0.02)
+
+
+@pytest.fixture
+def accepted_target_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str, dict[str, JsonValue]]]:
+    accepted: list[tuple[str, str, dict[str, JsonValue]]] = []
+    answer = SessionApiApprovalTransport.answer
+
+    async def recorded(
+        transport: SessionApiApprovalTransport,
+        session_id: str,
+        callback_id: str,
+        output: Mapping[str, JsonValue],
+    ) -> None:
+        await answer(transport, session_id, callback_id, output)
+        accepted.append((session_id, callback_id, dict(output)))
+
+    monkeypatch.setattr(SessionApiApprovalTransport, "answer", recorded)
+    return accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ask", "accept-edits", "auto-approve"])
+async def test_unattended_target_file_call_uses_existing_rules_and_mode(
+    mode: str,
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+) -> None:
+    # Prepare: reads are rule-allowed; accept-edits and bypass permit writes.
+    tool = "read_file" if mode == "ask" else "write_file"
+    arguments = (
+        {"path": "note.txt"}
+        if mode == "ask"
+        else {"path": "note.txt", "content": "ran"}
+    )
+    (workspace / "note.txt").write_text("before", encoding="utf-8")
+    target_model.mock(
+        side_effect=[
+            _tool_call(backend_contract_mistral_response, tool, arguments),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(
+                    agent_config=AgentConfig(cwd=str(workspace), approval_policy=mode)
+                )
+            )
+        ).backend
+
+        # Do
+        await _unattended_turn(backend)
+        read = await _unattended_idle(backend)
+
+        # Assert
+        [effect] = [
+            entry
+            for entry in read.state.history or []
+            if isinstance(entry, PublicEffectEntry)
+        ]
+        assert isinstance(effect.state, CompletedEffectState)
+        assert (workspace / "note.txt").read_text(encoding="utf-8") == (
+            "before" if mode == "ask" else "ran"
+        )
+        assert target_model.call_count == 2
+        if mode == "ask":
+            assert "before" in _tool_result_the_model_read(target_model)
+        assert read.state.active_callbacks == []
+        assert [output for _, _, output in accepted_target_answers] == [
+            {"decision": "allow", "scope": "once"}
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_approve", [False, True], ids=["ask", "bypass"])
+async def test_unattended_target_denylist_wins_over_bypass(
+    auto_approve: bool,
+    config_dir: Path,
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+) -> None:
+    # Prepare
+    _set_bash(config_dir, denylist=["echo"])
+    target_model.mock(
+        side_effect=[
+            _bash_call(backend_contract_mistral_response, "echo denied > note.txt"),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(
+                    agent_config=AgentConfig(
+                        cwd=str(workspace), auto_approve=auto_approve
+                    )
+                )
+            )
+        ).backend
+
+        # Do
+        await _unattended_turn(backend)
+        read = await _unattended_idle(backend)
+
+        # Assert
+        [effect] = [
+            entry
+            for entry in read.state.history or []
+            if isinstance(entry, PublicEffectEntry)
+        ]
+        assert isinstance(effect.state, FailedEffectState)
+        assert effect.state.error.code == "tool_denied"
+        assert "denylist" in _tool_result_the_model_read(target_model)
+        assert not (workspace / "note.txt").exists()
+        assert read.state.active_callbacks == []
+        assert len(accepted_target_answers) == 1
+        assert accepted_target_answers[0][2]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_unattended_target_headless_denies_an_unapproved_file_write(
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+) -> None:
+    # Prepare
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "ran"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(
+                    agent_config=AgentConfig(
+                        cwd=str(workspace), approval_policy="ask", headless=True
+                    )
+                )
+            )
+        ).backend
+
+        # Do
+        await _unattended_turn(backend)
+        read = await _unattended_idle(backend)
+
+        # Assert
+        [effect] = [
+            entry
+            for entry in read.state.history or []
+            if isinstance(entry, PublicEffectEntry)
+        ]
+        assert isinstance(effect.state, FailedEffectState)
+        assert effect.state.error.code == "tool_denied"
+        assert not (workspace / "note.txt").exists()
+        assert read.state.active_callbacks == []
+        assert len(accepted_target_answers) == 1
+        assert accepted_target_answers[0][2]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_unattended_target_manual_prompt_survives_late_follow_and_grants_next_call(
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+) -> None:
+    # Prepare: a file write in ask mode needs a real user's decision.
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "first"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(
+                    agent_config=AgentConfig(cwd=str(workspace), approval_policy="ask")
+                )
+            )
+        ).backend
+        await _unattended_turn(backend)
+        callback = await _unattended_prompt(backend)
+        assert not (workspace / "note.txt").exists()
+        assert accepted_target_answers == []
+        pending = await backend.read(SessionReadParams(session_id=backend.session_id))
+        assert pending.state.latest_turn is not None
+        assert pending.state.latest_turn.status == PublicTurnStatus.IN_PROGRESS
+
+        # Do: attach late, answer once, and detach before the next call.
+        subscription = await backend.subscribe(
+            SessionReadParams(session_id=backend.session_id)
+        )
+        assert [
+            entry.callback_id for entry in subscription.snapshot.state.active_callbacks
+        ] == [callback.callback_id]
+        await backend.respond_to_callback(
+            _approval(backend.session_id, callback.callback_id, "approve_for_session")
+        )
+        await _unattended_idle(backend)
+
+        # Consume the real subscription before closing it: an unstarted async
+        # generator's close does not detach the path's pending subscriber.
+        async def follow() -> None:
+            async for _ in subscription.events:
+                pass
+
+        following = asyncio.create_task(follow())
+        adapter = cast(UnifiedHarnessBackendAdapter, backend)
+        async with asyncio.timeout(5):
+            while not adapter._events_subscribed:
+                await asyncio.sleep(0.01)
+        following.cancel()
+        with suppress(asyncio.CancelledError):
+            await following
+        assert not adapter._events_subscribed
+        target_model.mock(
+            side_effect=[
+                _tool_call(
+                    backend_contract_mistral_response,
+                    "write_file",
+                    {"path": "note.txt", "content": "second"},
+                ),
+                backend_contract_mistral_response("Done again"),
+            ]
+        )
+        await _unattended_turn(backend, "again")
+        read = await _unattended_idle(backend)
+
+        # Assert: the app-server grant, not a runtime-wide grant, clears the call.
+        assert (workspace / "note.txt").read_text(encoding="utf-8") == "second"
+        assert read.state.active_callbacks == []
+        assert [output for _, _, output in accepted_target_answers] == [
+            {"decision": "allow", "scope": "once"},
+            {"decision": "allow", "scope": "once"},
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "concurrent_subscriber", [False, True], ids=["unfollowed", "concurrent-follow"]
+)
+async def test_unattended_target_recovers_approval_opened_before_gate_attachment_once(
+    concurrent_subscriber: bool,
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Prepare: hold only gate startup, after the real stream baseline is installed.
+    baseline, concurrent, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    starts = 0
+    start_gate = SessionApiPath._start_gate
+
+    async def held(path: SessionApiPath, *, initial: bool = False) -> None:
+        nonlocal starts
+        starts += 1
+        baseline.set()
+        if starts == 2:
+            concurrent.set()
+        await release.wait()
+        await start_gate(path, initial=initial)
+
+    monkeypatch.setattr(SessionApiPath, "_start_gate", held)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "ran"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(
+                    agent_config=AgentConfig(cwd=str(workspace), auto_approve=True)
+                )
+            )
+        ).backend
+        await asyncio.wait_for(baseline.wait(), 5)
+        await _unattended_turn(backend)
+        adapter = cast(UnifiedHarnessBackendAdapter, backend)
+        path = adapter._api_path
+        assert path is not None and path.commands.approvals is not None
+        async with asyncio.timeout(5):
+            while not (
+                opened := await path.commands.approvals.open_approvals(
+                    backend.session_id
+                )
+            ):
+                await asyncio.sleep(0.02)
+        [approval] = opened
+        assert not (workspace / "note.txt").exists()
+        assert accepted_target_answers == []
+        subscribing = (
+            asyncio.create_task(
+                backend.subscribe(SessionReadParams(session_id=backend.session_id))
+            )
+            if concurrent_subscriber
+            else None
+        )
+
+        # Do: live stream delivery and callbacks/tree reconciliation race.
+        if subscribing is not None:
+            await asyncio.wait_for(concurrent.wait(), 5)
+        release.set()
+        read = await _unattended_idle(backend)
+        if subscribing is not None:
+            subscription = await asyncio.wait_for(subscribing, 5)
+            assert subscription.snapshot.state.active_callbacks == []
+
+        # Assert: one accepted allow-once, one actual tool effect, no stale prompt.
+        assert (workspace / "note.txt").read_text(encoding="utf-8") == "ran"
+        assert read.state.active_callbacks == []
+        assert accepted_target_answers == [
+            (
+                backend.session_id,
+                approval.callback_id,
+                {"decision": "allow", "scope": "once"},
+            )
+        ]
+        assert target_model.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fail_first_read", [False, True], ids=["normal", "startup-retry"]
+)
+async def test_unattended_target_reopened_approval_keeps_its_original_deadline(
+    fail_first_read: bool,
+    config_dir: Path,
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+        EventsReadParams,
+    )
+    from mistralai_vibe_local_harness.vibe._session_api_extensions import StreamBatch
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+    from vibe.app_server._time import now_ms
+
+    # Prepare: leave a real open approval, then advance only the gate's clock.
+    _configure(config_dir, approval_timeout_seconds=60)
+    elapsed_ms = 0
+    initialize = ApprovalTimeoutState.__init__
+
+    def with_clock(
+        state: ApprovalTimeoutState, timeout_seconds: Callable[[], float | None]
+    ) -> None:
+        initialize(state, timeout_seconds, now_ms=lambda: now_ms() + elapsed_ms)
+
+    monkeypatch.setattr(ApprovalTimeoutState, "__init__", with_clock)
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "ran"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(
+                    agent_config=AgentConfig(cwd=str(workspace), approval_policy="ask")
+                )
+            )
+        ).backend
+        await _unattended_turn(backend)
+        callback = await _unattended_prompt(backend)
+        session_id = backend.session_id
+        assert accepted_target_answers == []
+    elapsed_ms = 61_000
+    failed_reads = 0
+    open_approvals = SessionApiApprovalTransport.open_approvals
+    root_streams: list[str] = []
+    read_stream = TargetSessionApiTransport.read_stream
+
+    async def fail_once(
+        transport: SessionApiApprovalTransport, root_session_id: str
+    ) -> Sequence[OpenApproval]:
+        nonlocal failed_reads
+        approvals = await open_approvals(transport, root_session_id)
+        if fail_first_read and approvals and failed_reads == 0:
+            failed_reads += 1
+            raise ConnectionResetError("startup approval read failed")
+        return approvals
+
+    async def counted_stream(
+        transport: TargetSessionApiTransport, params: EventsReadParams
+    ) -> AsyncIterator[StreamBatch]:
+        root_streams.append(params.session_id)
+        async with aclosing(read_stream(transport, params)) as stream:
+            async for batch in stream:
+                yield batch
+
+    monkeypatch.setattr(SessionApiApprovalTransport, "open_approvals", fail_once)
+    monkeypatch.setattr(TargetSessionApiTransport, "read_stream", counted_stream)
+
+    # Do: a new host reopens with no client. The original deadline is past.
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.resume(SessionResumeParams(session_id=session_id))
+        ).backend
+        read = await _unattended_idle(backend)
+
+        # Assert: a fresh deadline would leave it pending for another minute.
+        [effect] = [
+            entry
+            for entry in read.state.history or []
+            if isinstance(entry, PublicEffectEntry)
+        ]
+        assert isinstance(effect.state, FailedEffectState)
+        assert effect.state.error.code == "tool_denied"
+        assert not (workspace / "note.txt").exists()
+        assert read.state.active_callbacks == []
+        assert len(accepted_target_answers) == 1
+        assert accepted_target_answers[0][:2] == (session_id, callback.callback_id)
+        assert accepted_target_answers[0][2]["decision"] == "deny"
+        assert "timed out after 1m" in str(accepted_target_answers[0][2]["reason"])
+        assert failed_reads == int(fail_first_read)
+        assert (
+            any(
+                record.name == "vibe.app_server._session_follower"
+                and record.getMessage()
+                == "The Session follower could not start; retrying"
+                for record in caplog.records
+            )
+            is fail_first_read
+        )
+        assert root_streams == [session_id]
+        assert target_model.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_unattended_target_close_cancels_held_initial_reconciliation(
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    # Prepare: the baseline's stream is installed, but reconciliation is held.
+    reading, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def held(
+        transport: SessionApiApprovalTransport, root_session_id: str
+    ) -> Sequence[OpenApproval]:
+        reading.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("The startup read must be cancelled")
+
+    monkeypatch.setattr(SessionApiApprovalTransport, "open_approvals", held)
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workspace)))
+            )
+        ).backend
+        await asyncio.wait_for(reading.wait(), 5)
+        path = cast(UnifiedHarnessBackendAdapter, backend)._api_path
+        assert path is not None and path._streams is not None
+        streams = path._streams
+
+        # Do: close the real backend while its follower is still starting.
+        await asyncio.wait_for(backend.shutdown(), 5)
+
+        # Assert: neither the held startup nor its root stream outlives close.
+        assert cancelled.is_set()
+        assert streams._followers == {}
+        assert path._streams is None
+        assert path._gate is None
+        assert accepted_target_answers == []
+        assert target_model.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_unattended_target_pending_prompt_survives_detachment_and_close_cancels_it(
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+) -> None:
+    # Prepare
+    target_model.mock(
+        side_effect=[
+            _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "note.txt", "content": "ran"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(
+                    agent_config=AgentConfig(cwd=str(workspace), approval_policy="ask")
+                )
+            )
+        ).backend
+        await _unattended_turn(backend)
+        callback = await _unattended_prompt(backend)
+        subscription = await backend.subscribe(
+            SessionReadParams(session_id=backend.session_id)
+        )
+        adapter = cast(UnifiedHarnessBackendAdapter, backend)
+        path = adapter._api_path
+        assert path is not None and path._approvals is not None
+        shown = path._approvals.shown(callback.callback_id)
+        assert shown is not None
+
+        async def follow() -> None:
+            async for _ in subscription.events:
+                pass
+
+        following = asyncio.create_task(follow())
+        async with asyncio.timeout(5):
+            while not adapter._events_subscribed:
+                await asyncio.sleep(0.01)
+
+        # Do: detach the last subscriber, leaving the Session itself open.
+        following.cancel()
+        with suppress(asyncio.CancelledError):
+            await following
+        pending = await _unattended_prompt(backend)
+        assert pending.callback_id == callback.callback_id
+        assert not shown.answer.done()
+        assert accepted_target_answers == []
+        assert not (workspace / "note.txt").exists()
+        await backend.shutdown()
+
+        # Assert: close cancels the real prompt wait without allowing execution.
+        assert shown.answer.cancelled()
+        assert accepted_target_answers == []
+        assert not (workspace / "note.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_unattended_target_subagent_approval_uses_roots_rules(
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+) -> None:
+    # Prepare: a plain child reads a file the root's rules permit.
+    (workspace / "note.txt").write_text("child-marker", encoding="utf-8")
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            if _has_tool_result(request):
+                return backend_contract_mistral_response("child done")
+            return _tool_call(
+                backend_contract_mistral_response, "read_file", {"path": "note.txt"}
+            )
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(backend_contract_mistral_response)
+
+    target_model.mock(side_effect=answer)
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workspace)))
+            )
+        ).backend
+
+        # Do
+        await _unattended_turn(backend, "delegate")
+        await _unattended_idle(backend)
+        path = cast(UnifiedHarnessBackendAdapter, backend)._api_path
+        assert path is not None
+        waited = await (await path.subagents()).wait(10_000)
+
+        # Assert: the child executed and read its result with no root subscriber.
+        assert waited.settled
+        child_results = [
+            call.request
+            for call in target_model.calls
+            if _is_child_call(call.request) and _has_tool_result(call.request)
+        ]
+        assert len(child_results) == 1
+        assert "child-marker" in _tool_results(child_results[0])[-1]
+        assert any(
+            session_id != backend.session_id
+            for session_id, _, _ in accepted_target_answers
+        )
+        assert all(
+            output == {"decision": "allow", "scope": "once"}
+            for _, _, output in accepted_target_answers
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fail_child_read", [False, True], ids=["normal", "child-read-recovery"]
+)
+async def test_unattended_target_reopened_child_approval_keeps_its_original_deadline(
+    fail_child_read: bool,
+    config_dir: Path,
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        PageRequest as ApiPageRequest,
+        ToolResultHistoryEntry,
+    )
+    from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+        SessionReadParams as ApiSessionReadParams,
+    )
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+    from vibe.app_server._session_api_streams import SessionRead
+    from vibe.app_server._time import now_ms
+
+    # Prepare: close a real tree while its child waits for a manual approval.
+    _configure(config_dir, approval_timeout_seconds=60)
+    elapsed_ms = 0
+    initialize = ApprovalTimeoutState.__init__
+
+    def with_clock(
+        state: ApprovalTimeoutState, timeout_seconds: Callable[[], float | None]
+    ) -> None:
+        initialize(state, timeout_seconds, now_ms=lambda: now_ms() + elapsed_ms)
+
+    monkeypatch.setattr(ApprovalTimeoutState, "__init__", with_clock)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            if _has_tool_result(request):
+                return backend_contract_mistral_response("child done")
+            return _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "child.txt", "content": "ran"},
+            )
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(backend_contract_mistral_response)
+
+    target_model.mock(side_effect=answer)
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.start(
+                SessionStartParams(
+                    agent_config=AgentConfig(cwd=str(workspace), approval_policy="ask")
+                )
+            )
+        ).backend
+        path = cast(UnifiedHarnessBackendAdapter, backend)._api_path
+        assert path is not None and path._approvals is not None
+        child_prompt = asyncio.Event()
+        path._approvals.on_shown(lambda *_: child_prompt.set())
+        await _unattended_turn(backend, "delegate")
+        await asyncio.wait_for(child_prompt.wait(), 5)
+        await _unattended_idle(backend)
+        [callback] = await cast(
+            UnifiedHarnessBackendAdapter, backend
+        ).read_open_callbacks()
+        session_id, child_id = backend.session_id, callback.session_id
+        assert child_id != session_id
+        assert not (workspace / "child.txt").exists()
+    accepted_target_answers.clear()
+    elapsed_ms = 61_000
+    failed_reads = 0
+    recovering, release, attached = (asyncio.Event(), asyncio.Event(), asyncio.Event())
+    read_with_extensions = TargetSessionApiTransport.read_with_extensions
+    start_gate = SessionApiPath._start_gate
+    prompts_before_baseline: list[str] = []
+
+    async def child_read(
+        transport: TargetSessionApiTransport, params: ApiSessionReadParams
+    ) -> SessionRead:
+        nonlocal failed_reads
+        if fail_child_read and params.session_id == child_id:
+            if failed_reads == 0:
+                failed_reads += 1
+                raise ConnectionResetError("initial child baseline read failed")
+            recovering.set()
+            await release.wait()
+        return await read_with_extensions(transport, params)
+
+    async def observe_start(path: SessionApiPath, *, initial: bool = False) -> None:
+        assert path._approvals is not None
+        path._approvals.on_shown(
+            lambda sid, cid: (
+                prompts_before_baseline.append(cid)
+                if sid == child_id and sid not in path._states
+                else None
+            )
+        )
+        await start_gate(path, initial=initial)
+        if initial:
+            attached.set()
+
+    monkeypatch.setattr(TargetSessionApiTransport, "read_with_extensions", child_read)
+    monkeypatch.setattr(SessionApiPath, "_start_gate", observe_start)
+
+    # Do: reopen with no client; only the child's baseline fails, once.
+    async with _unattended_host(process_services) as host:
+        backend = (
+            await host.resume(SessionResumeParams(session_id=session_id))
+        ).backend
+        path = cast(UnifiedHarnessBackendAdapter, backend)._api_path
+        assert path is not None and path._approvals is not None
+        try:
+            await asyncio.wait_for(attached.wait(), 5)
+            if fail_child_read:
+                await asyncio.wait_for(recovering.wait(), 5)
+                await path._attach_gate()
+                assert child_id not in path._states
+                assert path._approvals.shown(callback.callback_id) is None
+                assert accepted_target_answers == []
+        finally:
+            release.set()
+        waited = await (await path.subagents()).wait(2_000)
+
+        # Assert: recovery denies once at the old deadline, never executing the tool.
+        assert prompts_before_baseline == []
+        assert waited.settled
+        assert failed_reads == int(fail_child_read)
+        assert len(accepted_target_answers) == 1
+        assert accepted_target_answers[0][:2] == (child_id, callback.callback_id)
+        assert accepted_target_answers[0][2]["decision"] == "deny"
+        assert "timed out after 1m" in str(accepted_target_answers[0][2]["reason"])
+        assert path._approvals.shown(callback.callback_id) is None
+        assert not (workspace / "child.txt").exists()
+        child_readback, _ = await path.commands.transport.read_with_extensions(
+            ApiSessionReadParams(session_id=child_id, history=ApiPageRequest(limit=50))
+        )
+        assert child_readback.state.active_callbacks == []
+        assert child_readback.state.history is not None
+        [result] = [
+            entry
+            for entry in child_readback.state.history.items
+            if isinstance(entry, ToolResultHistoryEntry)
+        ]
+        assert result.error is not None and result.error.code == "permission_denied"
+        assert "timed out after 1m" in result.error.message
+        assert _child_calls(target_model) == 2
+
+
+@pytest.mark.asyncio
+async def test_unattended_target_stale_child_cursor_recovery_keeps_original_deadline(
+    config_dir: Path,
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A child baseline installed before its model opens an approval.
+    *Do*: Lose the stream, open the approval, then recover past its timeout
+        with one failed child read and the retry held.
+    *Assert*: No decision starts from stale state; recovery denies once at the
+        original deadline, without a prompt or tool execution.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        PageRequest as ApiPageRequest,
+        ToolResultHistoryEntry,
+    )
+    from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+        SessionReadParams as ApiSessionReadParams,
+    )
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+    from vibe.app_server._session_api_streams import SessionRead
+    from vibe.app_server._time import now_ms
+
+    # Prepare
+    _configure(config_dir, approval_timeout_seconds=60)
+    elapsed_ms = 0
+    initialize = ApprovalTimeoutState.__init__
+
+    def with_clock(
+        state: ApprovalTimeoutState, timeout_seconds: Callable[[], float | None]
+    ) -> None:
+        initialize(state, timeout_seconds, now_ms=lambda: now_ms() + elapsed_ms)
+
+    monkeypatch.setattr(ApprovalTimeoutState, "__init__", with_clock)
+    model_started, release_model = asyncio.Event(), asyncio.Event()
+    recovering, release_read = asyncio.Event(), asyncio.Event()
+    failed_reads = 0
+    prompts: list[str] = []
+
+    class HeldChildWrite(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            model_started.set()
+            await release_model.wait()
+            response = _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "child.txt", "content": "ran"},
+            )
+            async for chunk in response.aiter_bytes():
+                yield chunk
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            if _has_tool_result(request):
+                return backend_contract_mistral_response("child done")
+            return httpx.Response(
+                200,
+                stream=HeldChildWrite(),
+                headers={"Content-Type": "text/event-stream"},
+            )
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(backend_contract_mistral_response)
+
+    target_model.mock(side_effect=answer)
+    async with _unattended_host(process_services) as host:
+        try:
+            backend = (
+                await host.start(
+                    SessionStartParams(
+                        agent_config=AgentConfig(
+                            cwd=str(workspace), approval_policy="ask"
+                        )
+                    )
+                )
+            ).backend
+            await _unattended_turn(backend, "delegate")
+            await asyncio.wait_for(model_started.wait(), 5)
+            await _unattended_idle(backend)
+            path = cast(UnifiedHarnessBackendAdapter, backend)._api_path
+            assert path is not None and path._approvals is not None
+            assert path.commands.approvals is not None
+            path._approvals.on_shown(lambda _sid, cid: prompts.append(cid))
+            async with asyncio.timeout(5):
+                while len(path._states) != 2:
+                    await asyncio.sleep(0)
+            [child_id] = [sid for sid in path._states if sid != backend.session_id]
+            old_child = path._states[child_id]
+            assert old_child.open_callbacks() == ()
+            accepted_target_answers.clear()  # The root's spawn already settled.
+            cursor = path._last_root_event_id
+            assert cursor is not None
+            read_with_extensions = TargetSessionApiTransport.read_with_extensions
+
+            async def child_read(
+                transport: TargetSessionApiTransport, params: ApiSessionReadParams
+            ) -> SessionRead:
+                nonlocal failed_reads
+                if params.session_id == child_id:
+                    if failed_reads == 0:
+                        failed_reads += 1
+                        raise ConnectionResetError("child baseline read failed")
+                    recovering.set()
+                    await release_read.wait()
+                return await read_with_extensions(transport, params)
+
+            # Do: keep the pump from recovering until the outage approval exists.
+            async with path._start_lock:
+                assert path._streams is not None
+                await path._close_stream(path._streams)
+                release_model.set()
+                async with asyncio.timeout(5):
+                    while not (
+                        opened := await path.commands.approvals.open_approvals(
+                            backend.session_id
+                        )
+                    ):
+                        await asyncio.sleep(0)
+                [approval] = opened
+                assert approval.session_id == child_id
+                assert path._callback_opened_at(child_id, approval.callback_id) is None
+                elapsed_ms = 61_000
+                monkeypatch.setattr(
+                    TargetSessionApiTransport, "read_with_extensions", child_read
+                )
+                assert await path._try_resume_stream(cursor)
+                await path._attach_gate()
+                await asyncio.wait_for(recovering.wait(), 5)
+                assert path._states[child_id] is old_child
+                assert path._gate is not None
+                assert approval.callback_id not in path._gate._tasks
+                assert prompts == []
+                assert accepted_target_answers == []
+            await path._start_gate(initial=True)
+            assert approval.callback_id not in path._gate._tasks
+            assert prompts == []
+            assert accepted_target_answers == []
+            release_read.set()
+            waited = await (await path.subagents()).wait(2_000)
+            # Repeated reconciliation must not start another accepted decision.
+            await path._start_gate(initial=True)
+            await path._attach_gate()
+
+            # Assert
+            assert waited.settled
+            assert failed_reads == 1
+            assert prompts == []
+            assert len(accepted_target_answers) == 1
+            assert accepted_target_answers[0][:2] == (child_id, approval.callback_id)
+            assert accepted_target_answers[0][2]["decision"] == "deny"
+            assert "timed out after 1m" in str(accepted_target_answers[0][2]["reason"])
+            assert not (workspace / "child.txt").exists()
+            child_readback, _ = await path.commands.transport.read_with_extensions(
+                ApiSessionReadParams(
+                    session_id=child_id, history=ApiPageRequest(limit=50)
+                )
+            )
+            assert child_readback.state.active_callbacks == []
+            assert child_readback.state.history is not None
+            [result] = [
+                entry
+                for entry in child_readback.state.history.items
+                if isinstance(entry, ToolResultHistoryEntry)
+            ]
+            assert result.error is not None and result.error.code == "permission_denied"
+            assert "timed out after 1m" in result.error.message
+            assert _child_calls(target_model) == 2
+        finally:
+            release_model.set()
+            release_read.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reconcile_after_replay", [False, True], ids=["replay", "repeated-reconcile"]
+)
+async def test_unattended_target_stale_root_cursor_recovery_keeps_original_deadline(
+    reconcile_after_replay: bool,
+    config_dir: Path,
+    workspace: Path,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    accepted_target_answers: list[tuple[str, str, dict[str, JsonValue]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A root baseline installed before its model opens an approval.
+    *Do*: Lose the stream, open the approval, and let the real pump reconcile
+        before replay, past the original deadline.
+    *Assert*: Only replay dispatches the approval, with its original timestamp;
+        one timeout denial closes it without a prompt or tool execution.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        PageRequest as ApiPageRequest,
+        ToolResultHistoryEntry,
+    )
+    from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+        SessionReadParams as ApiSessionReadParams,
+    )
+    from vibe.app_server._approval_timeout import ApprovalTimeoutState
+    from vibe.app_server._time import now_ms
+    from vibe.app_server.approvals import ApprovalGate
+
+    # Prepare
+    _configure(config_dir, approval_timeout_seconds=60)
+    elapsed_ms = 0
+    initialize = ApprovalTimeoutState.__init__
+
+    def with_clock(
+        state: ApprovalTimeoutState, timeout_seconds: Callable[[], float | None]
+    ) -> None:
+        initialize(state, timeout_seconds, now_ms=lambda: now_ms() + elapsed_ms)
+
+    monkeypatch.setattr(ApprovalTimeoutState, "__init__", with_clock)
+    model_started, release_model = asyncio.Event(), asyncio.Event()
+    reconciled, release_replay = asyncio.Event(), asyncio.Event()
+    prompt_shown, release_answer = asyncio.Event(), asyncio.Event()
+    dispatches: list[int | None] = []
+    prompts: list[str] = []
+
+    class HeldRootWrite(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            model_started.set()
+            await release_model.wait()
+            response = _tool_call(
+                backend_contract_mistral_response,
+                "write_file",
+                {"path": "root.txt", "content": "ran"},
+            )
+            async for chunk in response.aiter_bytes():
+                yield chunk
+
+    target_model.mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                stream=HeldRootWrite(),
+                headers={"Content-Type": "text/event-stream"},
+            ),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+    async with _unattended_host(process_services) as host:
+        try:
+            backend = (
+                await host.start(
+                    SessionStartParams(
+                        agent_config=AgentConfig(
+                            cwd=str(workspace), approval_policy="ask"
+                        )
+                    )
+                )
+            ).backend
+            await _unattended_turn(backend)
+            await asyncio.wait_for(model_started.wait(), 5)
+            path = cast(UnifiedHarnessBackendAdapter, backend)._api_path
+            assert path is not None and path._approvals is not None
+            assert path.commands.approvals is not None
+            async with asyncio.timeout(5):
+                while path._streams is None or path._gate is None:
+                    await asyncio.sleep(0)
+            gate = path._gate
+            old_root = path._states[backend.session_id]
+            assert path._last_root_event_id is not None
+
+            def shown(_sid: str, cid: str) -> None:
+                prompts.append(cid)
+                prompt_shown.set()
+
+            path._approvals.on_shown(shown)
+            attach_gate = path._attach_gate
+            opened = ApprovalGate.opened
+            answer = SessionApiApprovalTransport.answer
+
+            async def reconcile_before_replay() -> None:
+                await attach_gate()
+                reconciled.set()
+                await release_replay.wait()
+
+            def observe_dispatch(owner: ApprovalGate, approval: OpenApproval) -> None:
+                if owner is gate and approval.callback_id not in owner._tasks:
+                    dispatches.append(approval.opened_at_ms)
+                opened(owner, approval)
+
+            async def answer_after_inspection(
+                transport: SessionApiApprovalTransport,
+                session_id: str,
+                callback_id: str,
+                output: Mapping[str, JsonValue],
+            ) -> None:
+                await release_answer.wait()
+                await answer(transport, session_id, callback_id, output)
+
+            monkeypatch.setattr(path, "_attach_gate", reconcile_before_replay)
+            monkeypatch.setattr(ApprovalGate, "opened", observe_dispatch)
+            monkeypatch.setattr(
+                SessionApiApprovalTransport, "answer", answer_after_inspection
+            )
+
+            # Do: the real pump waits on the existing startup lock during the outage.
+            async with path._start_lock:
+                assert path._streams is not None
+                await path._close_stream(path._streams)
+                release_model.set()
+                async with asyncio.timeout(5):
+                    while not (
+                        approvals := await path.commands.approvals.open_approvals(
+                            backend.session_id
+                        )
+                    ):
+                        await asyncio.sleep(0)
+                [approval] = approvals
+                assert approval.session_id == backend.session_id
+                assert (
+                    path._callback_opened_at(backend.session_id, approval.callback_id)
+                    is None
+                )
+                elapsed_ms = 61_000
+            await asyncio.wait_for(reconciled.wait(), 5)
+            assert path._states[backend.session_id] is old_root
+            if dispatches:
+                await asyncio.wait_for(prompt_shown.wait(), 5)
+            assert dispatches == [], (dispatches, prompts, accepted_target_answers)
+            assert prompts == []
+            assert accepted_target_answers == []
+            release_replay.set()
+            async with asyncio.timeout(5):
+                while (
+                    original_opened_at := path._callback_opened_at(
+                        backend.session_id, approval.callback_id
+                    )
+                ) is None:
+                    await asyncio.sleep(0)
+            if reconcile_after_replay:
+                await path._start_gate(initial=True)
+                await path._attach_gate()
+            assert dispatches == [original_opened_at]
+            release_answer.set()
+            read = await _unattended_idle(backend)
+
+            # Assert
+            assert prompts == []
+            assert len(accepted_target_answers) == 1
+            assert accepted_target_answers[0][:2] == (
+                backend.session_id,
+                approval.callback_id,
+            )
+            assert accepted_target_answers[0][2]["decision"] == "deny"
+            assert "timed out after 1m" in str(accepted_target_answers[0][2]["reason"])
+            assert read.state.active_callbacks == []
+            assert (
+                await path.commands.approvals.open_approvals(backend.session_id) == []
+            )
+            assert not (workspace / "root.txt").exists()
+            [effect] = [
+                entry
+                for entry in read.state.history or []
+                if isinstance(entry, PublicEffectEntry)
+            ]
+            assert isinstance(effect.state, FailedEffectState)
+            assert effect.state.error.code == "tool_denied"
+            root_readback, _ = await path.commands.transport.read_with_extensions(
+                ApiSessionReadParams(
+                    session_id=backend.session_id, history=ApiPageRequest(limit=50)
+                )
+            )
+            assert root_readback.state.active_callbacks == []
+            assert root_readback.state.history is not None
+            [result] = [
+                entry
+                for entry in root_readback.state.history.items
+                if isinstance(entry, ToolResultHistoryEntry)
+            ]
+            assert result.error is not None and result.error.code == "permission_denied"
+            assert "timed out after 1m" in result.error.message
+            assert "timed out after 1m" in _tool_result_the_model_read(target_model)
+            assert target_model.call_count == 2
+        finally:
+            release_model.set()
+            release_replay.set()
+            release_answer.set()
+
+
 _APPROVAL_MODES = ["ask", "accept-edits", "smart-approve", "auto-approve"]
 
 
@@ -7076,30 +9929,680 @@ def reviewer_agent(config_dir: Path) -> None:
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("reviewer_agent")
-async def test_switching_agents_is_refused(
-    vibe_client: AppServerClient, session_id: str
-) -> None:
-    """The Session would keep the instructions and tools it started with."""
-    # Do
-    error = await refused(
-        vibe_client.request(
+async def _switch_agent(
+    client: AppServerClient, session_id: str, agent: str
+) -> RuntimeMutationResponse:
+    return RuntimeMutationResponse.model_validate(
+        await client.request(
             "session/agent/update",
-            AgentSwitchParams(session_id=session_id, agent_name="reviewer"),
-        )
-    )
-    kept = RuntimeMutationResponse.model_validate(
-        await vibe_client.request(
-            "session/agent/update",
-            AgentSwitchParams(session_id=session_id, agent_name="default"),
+            AgentSwitchParams(session_id=session_id, agent_name=agent),
         )
     )
 
+
+def _last_user_texts(target_model: respx.Route) -> str:
+    return "\n".join(_user_texts(target_model.calls.last.request))
+
+
+_AGENT_DROPPED = "Instructions `vibe.agent` no longer apply."
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_an_agent_switch_applies_from_the_next_turn(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """The Session keeps the instructions it started with: the next Turn reads
+    the new agent's under a key, and switching back drops them.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+
+    # Do
+    switched = await _switch_agent(vibe_client, session_id, "reviewer")
+    await _run_turn(vibe_client, session_id, "second")
+    as_reviewer = _last_user_texts(target_model)
+    await _switch_agent(vibe_client, session_id, "default")
+    await _run_turn(vibe_client, session_id, "third")
+    as_default = _last_user_texts(target_model)
+
     # Assert
-    assert error.code == ProtocolErrorCode.NOT_IMPLEMENTED
-    assert error.data == {"reason": TARGET_RUNTIME_UNSUPPORTED}
-    assert kept.runtime.active_agent.name == "default"
+    assert switched.status == RuntimeMutationStatus.APPLIED
+    assert switched.runtime.active_agent.name == "reviewer"
+    assert "Review the code." in as_reviewer
+    assert _AGENT_DROPPED not in as_reviewer
+    assert _AGENT_DROPPED in as_default
+    assert "Review the code." not in _system_prompt(target_model)
+
+
+@pytest.mark.asyncio
+async def test_an_agent_switch_applies_the_agents_tool_rules(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A tool the new agent turns off is refused from the next call."""
+    # Prepare
+    (config_dir / "agents").mkdir()
+    (config_dir / "agents" / "reader.toml").write_text(
+        'disabled_tools = ["bash"]\n', encoding="utf-8"
+    )
+    started = SessionStartResponse.model_validate(
+        await vibe_client.request(
+            "session/start",
+            SessionStartParams(
+                agent_config=AgentConfig(cwd=str(workspace), auto_approve=True)
+            ),
+        )
+    )
+    session_id = started.state.session.id
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "hi")
+    target_model.mock(
+        side_effect=[
+            _bash_call(backend_contract_mistral_response, "echo ran > note.txt"),
+            backend_contract_mistral_response("Done"),
+        ]
+    )
+
+    # Do
+    await _switch_agent(vibe_client, session_id, "reader")
+    prompts = await _run_answering(vibe_client, session_id, "write it", "allow")
+
+    # Assert
+    assert prompts == []
+    assert not (workspace / "note.txt").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_a_fork_after_an_agent_switch_follows_the_agent(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A fork of a Session that switched agent keeps that agent's instructions."""
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _switch_agent(vibe_client, session_id, "reviewer")
+
+    # Do
+    forked = await _fork(vibe_client, session_id)
+    await _run_turn(vibe_client, forked.state.session.id, "second")
+
+    # Assert
+    assert forked.state.session.id != session_id
+    assert "Review the code." in _last_user_texts(target_model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_a_reopened_session_drops_the_agent_instructions_on_a_switch_back(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """The agent the Session's instructions were built for is saved while it
+    runs another one, so a reopen knows the key to drop.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _switch_agent(vibe_client, session_id, "reviewer")
+    await stop_session(vibe_client, session_id)
+
+    # Do
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        reopened_on = (await _runtime(client, session_id)).active_agent.name
+        await _switch_agent(client, session_id, "default")
+        await _run_turn(client, session_id, "again")
+    pins = json.loads((session_folder / "target" / "pins.json").read_text())
+
+    # Assert
+    assert reopened_on == "reviewer"
+    assert _AGENT_DROPPED in _last_user_texts(target_model)
+    assert "instructions_agent" not in pins
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_a_move_after_an_agent_switch_builds_the_instructions_for_it(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A move writes the instructions of the agent the Session runs, so the
+    ones an agent switch held under a key are dropped.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _switch_agent(vibe_client, session_id, "reviewer")
+
+    # Do
+    await _relocate(vibe_client, session_id, other_folder)
+    await _run_turn(vibe_client, session_id, "moved")
+    pins = json.loads((session_folder / "target" / "pins.json").read_text())
+
+    # Assert
+    assert "Review the code." in _system_prompt(target_model)
+    assert _AGENT_DROPPED in _last_user_texts(target_model)
+    assert "instructions_agent" not in pins
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_a_move_that_fails_to_drop_the_agent_instructions_drops_them_later(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key the move could not drop is dropped at the next Turn boundary."""
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _switch_agent(vibe_client, session_id, "reviewer")
+    write = _session_api_commands.SessionApiCommands.write_agent_instructions
+    failed = False
+
+    async def fail_first_drop(
+        self: _session_api_commands.SessionApiCommands, content: str | None
+    ) -> None:
+        nonlocal failed
+        if content is None and not failed:
+            failed = True
+            raise RuntimeError("transport lost")
+        await write(self, content)
+
+    monkeypatch.setattr(
+        _session_api_commands.SessionApiCommands,
+        "write_agent_instructions",
+        fail_first_drop,
+    )
+
+    # Do
+    await _relocate(vibe_client, session_id, other_folder)
+    await _run_turn(vibe_client, session_id, "moved")
+    moved = _last_user_texts(target_model)
+    pins = json.loads((session_folder / "target" / "pins.json").read_text())
+
+    # Assert
+    assert failed
+    assert _AGENT_DROPPED in moved
+    assert "instructions_agent" not in pins
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_a_move_that_fails_to_save_the_dropped_agent_instructions_saves_it_later(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The moved instructions are built for the agent the Session runs, even
+    when saving that fails: a switch to the start agent then gives its
+    instructions under the key.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _switch_agent(vibe_client, session_id, "reviewer")
+    write = _target_session_pins.atomic_replace
+    failed = False
+
+    async def fail_first_clear(path: Path, content: str) -> None:
+        nonlocal failed
+        if not failed and "instructions_agent" not in content:
+            failed = True
+            raise OSError("disk full")
+        await write(path, content)
+
+    monkeypatch.setattr(_target_session_pins, "atomic_replace", fail_first_clear)
+
+    # Do
+    await _relocate(vibe_client, session_id, other_folder)
+    await _run_turn(vibe_client, session_id, "moved")
+    await _switch_agent(vibe_client, session_id, "default")
+    await _run_turn(vibe_client, session_id, "back")
+    pins = json.loads((session_folder / "target" / "pins.json").read_text())
+
+    # Assert
+    assert failed
+    assert 'you now run as the agent "default"' in _last_user_texts(target_model)
+    assert pins["instructions_agent"] == "reviewer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_a_move_that_fails_to_save_the_agent_pin_clears_it_later(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pin the move could not save still names the agent the prompt was
+    built for before it. The next boundary clears it, and switching back
+    writes that agent's instructions over the prompt the move wrote.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _switch_agent(vibe_client, session_id, "reviewer")
+    persist = _target_session_pins.TargetSessionPins.persist_instructions_agent
+    failed = False
+
+    async def fail_first_save(
+        self: _target_session_pins.TargetSessionPins, agent: str | None
+    ) -> None:
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("disk full")
+        await persist(self, agent)
+
+    monkeypatch.setattr(
+        _target_session_pins.TargetSessionPins,
+        "persist_instructions_agent",
+        fail_first_save,
+    )
+
+    # Do
+    await _relocate(vibe_client, session_id, other_folder)
+    await _run_turn(vibe_client, session_id, "moved")
+    # A Turn start waits for the last Turn end's boundary, which clears the pin.
+    await _run_turn(vibe_client, session_id, "settled")
+    pins = json.loads((session_folder / "target" / "pins.json").read_text())
+    await _switch_agent(vibe_client, session_id, "default")
+    await _run_turn(vibe_client, session_id, "back")
+    switched_pins = json.loads((session_folder / "target" / "pins.json").read_text())
+
+    # Assert
+    assert failed
+    assert "instructions_agent" not in pins
+    assert "Review the code." in _system_prompt(target_model)
+    assert 'you now run as the agent "default"' in _last_user_texts(target_model)
+    assert switched_pins["instructions_agent"] == "reviewer"
+
+
+@pytest.mark.asyncio
+async def test_a_move_away_from_a_folder_agent_builds_the_instructions_for_the_one_it_runs(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    tmp_path: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A move to a folder without the agent the Session ran builds the
+    instructions for the agent it runs there: no key is held for the gone one.
+    """
+    # Prepare
+    agents = workspace / ".vibe" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "local.toml").write_text(
+        'instructions = "Local rules."\n', encoding="utf-8"
+    )
+    trusted_folders_manager.trust_for_session(workspace)
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    try:
+        started = SessionStartResponse.model_validate(
+            await vibe_client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workspace))),
+            )
+        )
+        session_id = started.state.session.id
+        await _run_turn(vibe_client, session_id, "first")
+        await _switch_agent(vibe_client, session_id, "local")
+        await _run_turn(vibe_client, session_id, "local turn")
+
+        # Do
+        await _relocate(vibe_client, session_id, other_folder)
+        await _run_turn(vibe_client, session_id, "moved")
+        await _run_turn(vibe_client, session_id, "settled")
+        running = (await _runtime(vibe_client, session_id)).active_agent.name
+        forked = await _fork(vibe_client, session_id, attach=False)
+    finally:
+        trusted_folders_manager.revoke_session_trust(workspace)
+    pins_file = tmp_path / "sessions" / "unified" / session_id / "target" / "pins.json"
+    pins = json.loads(pins_file.read_text())
+
+    # Assert
+    assert running != "local"
+    assert "instructions_agent" not in pins
+    assert forked.state.session.id != session_id
+
+
+@pytest.mark.asyncio
+async def test_a_reopen_right_after_a_move_away_from_a_folder_agent_writes_no_note(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """The move saves the agent it runs: a reopen before the next Turn finds
+    the instructions built for it, with no key to give.
+    """
+    # Prepare
+    agents = workspace / ".vibe" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "local.toml").write_text(
+        'instructions = "Local rules."\n', encoding="utf-8"
+    )
+    trusted_folders_manager.trust_for_session(workspace)
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    try:
+        started = SessionStartResponse.model_validate(
+            await vibe_client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workspace))),
+            )
+        )
+        session_id = started.state.session.id
+        await _run_turn(vibe_client, session_id, "first")
+        await _switch_agent(vibe_client, session_id, "local")
+        await _run_turn(vibe_client, session_id, "local turn")
+        await _relocate(vibe_client, session_id, other_folder)
+        await stop_session(vibe_client, session_id)
+
+        # Do
+        async with _another_client(process_services) as client:
+            await _resume(client, session_id)
+            await _run_turn(client, session_id, "reopened")
+            forked = await _fork(client, session_id, attach=False)
+    finally:
+        trusted_folders_manager.revoke_session_trust(workspace)
+
+    # Assert
+    after_drop = _last_user_texts(target_model).rsplit(_AGENT_DROPPED, 1)[1]
+    assert 'Instructions key="vibe.agent"' not in after_drop
+    assert forked.state.session.id != session_id
+
+
+@pytest.mark.asyncio
+async def test_a_closed_session_moved_away_from_a_folder_agent_reopens_with_no_note(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    tmp_path: Path,
+    other_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """A move of a closed Session saves the agent the new folder runs: its
+    reopen finds the instructions built for it, with no key to give.
+    """
+    # Prepare
+    agents = workspace / ".vibe" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "local.toml").write_text(
+        'instructions = "Local rules."\n', encoding="utf-8"
+    )
+    trusted_folders_manager.trust_for_session(workspace)
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    try:
+        started = SessionStartResponse.model_validate(
+            await vibe_client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workspace))),
+            )
+        )
+        session_id = started.state.session.id
+        await _run_turn(vibe_client, session_id, "first")
+        await _switch_agent(vibe_client, session_id, "local")
+        await _run_turn(vibe_client, session_id, "local turn")
+        await stop_session(vibe_client, session_id)
+
+        # Do
+        async with _another_client(process_services) as client:
+            await _relocate(client, session_id, other_folder)
+            await _resume(client, session_id)
+            await _run_turn(client, session_id, "reopened")
+            forked = await _fork(client, session_id, attach=False)
+    finally:
+        trusted_folders_manager.revoke_session_trust(workspace)
+    pins_file = tmp_path / "sessions" / "unified" / session_id / "target" / "pins.json"
+    pins = json.loads(pins_file.read_text())
+
+    # Assert
+    after_drop = _last_user_texts(target_model).rsplit(_AGENT_DROPPED, 1)[1]
+    assert 'Instructions key="vibe.agent"' not in after_drop
+    assert "instructions_agent" not in pins
+    assert forked.state.session.id != session_id
+
+
+@pytest.fixture
+def huge_agent(config_dir: Path) -> None:
+    """An agent whose instructions Core does not fit, added before the app
+    server starts.
+    """
+    (config_dir / "agents").mkdir()
+    (config_dir / "agents" / "huge.toml").write_text(
+        f'instructions = "{"Review every line. " * 20_000}"\n', encoding="utf-8"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("huge_agent")
+async def test_an_agent_whose_instructions_do_not_fit_is_refused(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """Core refuses instructions past the room it gives them: the switch is
+    refused as an invalid configuration, and the Session keeps its agent.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+
+    # Do
+    error = await refused(_switch_agent(vibe_client, session_id, "huge"))
+    running = (await _runtime(vibe_client, session_id)).active_agent.name
+    await _run_turn(vibe_client, session_id, "again")
+    pins = json.loads((session_folder / "target" / "pins.json").read_text())
+
+    # Assert
+    assert error.code == ProtocolErrorCode.INVALID_PARAMS
+    assert running == "default"
+    assert "instructions_agent" not in pins
+    assert 'Instructions key="vibe.agent"' not in _last_user_texts(target_model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("huge_agent")
+async def test_an_agent_picked_during_a_turn_whose_instructions_do_not_fit_is_dropped(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    target_model: respx.Route,
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A switch settled at the Turn's end whose instructions Core refuses puts
+    the Session back on the agent it ran, and saves that.
+    """
+    # Prepare
+    started = asyncio.Event()
+    release = asyncio.Event()
+    target_model.mock(
+        side_effect=[
+            backend_contract_gated_mistral_response(
+                "held", started=started, release=release
+            ),
+            *[backend_contract_mistral_response("Done")] * 4,
+        ]
+    )
+    turn = asyncio.create_task(_run_turn(vibe_client, session_id, "first"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+
+        # Do
+        await _switch_agent(vibe_client, session_id, "huge")
+    finally:
+        release.set()
+    await turn
+    await _run_turn(vibe_client, session_id, "next")
+    running = (await _runtime(vibe_client, session_id)).active_agent.name
+    pins = json.loads((session_folder / "target" / "pins.json").read_text())
+
+    # Assert
+    assert running == "default"
+    assert pins.get("agent_name") != "huge"
+    assert "instructions_agent" not in pins
+    assert 'Instructions key="vibe.agent"' not in _last_user_texts(target_model)
+
+
+@pytest.mark.asyncio
+async def test_a_reopen_without_the_start_agent_gives_the_running_ones_instructions(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """A Session started on an agent removed before its reopen runs another
+    one: the instructions it started with no longer apply.
+    """
+    # Prepare
+    (config_dir / "agents").mkdir()
+    (config_dir / "agents" / "planner.toml").write_text(
+        'instructions = "Plan first."\n', encoding="utf-8"
+    )
+    started = SessionStartResponse.model_validate(
+        await vibe_client.request(
+            "session/start",
+            SessionStartParams(
+                agent_config=AgentConfig(cwd=str(workspace), agent="planner")
+            ),
+        )
+    )
+    session_id = started.state.session.id
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await stop_session(vibe_client, session_id)
+    (config_dir / "agents" / "planner.toml").unlink()
+
+    # Do
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        reopened_on = (await _runtime(client, session_id)).active_agent.name
+        await _run_turn(client, session_id, "again")
+
+    # Assert
+    assert reopened_on != "planner"
+    assert (
+        f'you now run as the agent "{reopened_on}", not "planner"'
+        in _last_user_texts(target_model)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_a_reopen_without_the_switched_agent_gives_the_running_ones_instructions(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """A reopen that falls back from an agent since removed gives the
+    instructions of the agent it runs, not the removed one's.
+    """
+    # Prepare
+    (config_dir / "agents" / "planner.toml").write_text(
+        'instructions = "Plan first."\n', encoding="utf-8"
+    )
+    started = SessionStartResponse.model_validate(
+        await vibe_client.request(
+            "session/start",
+            SessionStartParams(
+                agent_config=AgentConfig(cwd=str(workspace), agent="planner")
+            ),
+        )
+    )
+    session_id = started.state.session.id
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _switch_agent(vibe_client, session_id, "reviewer")
+    await stop_session(vibe_client, session_id)
+    (config_dir / "agents" / "reviewer.toml").unlink()
+
+    # Do
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        reopened_on = (await _runtime(client, session_id)).active_agent.name
+        await _run_turn(client, session_id, "again")
+
+    # Assert
+    assert reopened_on != "reviewer"
+    assert f'you now run as the agent "{reopened_on}"' in _last_user_texts(target_model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("reviewer_agent")
+async def test_a_rewind_before_an_agent_switch_keeps_the_agent_instructions(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """The rewind undoes the key it cuts, and the Session still runs the agent
+    the user picked, so its instructions are held again.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _switch_agent(vibe_client, session_id, "reviewer")
+    await _run_turn(vibe_client, session_id, "second")
+    read = await read_session(vibe_client, session_id)
+
+    # Do
+    await vibe_client.request(
+        "session/rewind",
+        SessionRewindParams(
+            session_id=session_id,
+            entry_id=_user_entry_id(read, "first"),
+            inplace=True,
+            restore_files=False,
+        ),
+    )
+    await _run_turn(vibe_client, session_id, "again")
+
+    # Assert
+    assert "Review the code." in _last_user_texts(target_model)
 
 
 @pytest.fixture
@@ -7206,7 +10709,7 @@ async def test_an_answer_the_target_rejects_is_invalid_and_a_corrected_one_is_ac
 
 
 @pytest.mark.asyncio
-async def test_another_answer_to_an_answered_callback_is_accepted_and_ignored(
+async def test_a_different_second_answer_to_an_answered_approval_is_a_conflict(
     vibe_client: AppServerClient,
     session_id: str,
     waiting_turn: tuple[str, str],
@@ -7219,30 +10722,43 @@ async def test_another_answer_to_an_answered_callback_is_accepted_and_ignored(
     )
     await until_idle(vibe_client, session_id)
 
-    # Do
+    # Do: repeating the same answer still succeeds; a different answer conflicts.
     await vibe_client.request(
-        "callback/result", _approval(session_id, callback_id, "approve")
+        "callback/result", _approval(session_id, callback_id, "deny")
+    )
+    error = await refused(
+        vibe_client.request(
+            "callback/result", _approval(session_id, callback_id, "approve")
+        )
     )
 
     # Assert
+    assert error.code is ProtocolErrorCode.CONFLICT
     assert not (workspace / "note.txt").exists()
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("waiting_turn")
-async def test_an_answer_to_a_callback_the_target_does_not_know_is_an_internal_error(
-    vibe_client: AppServerClient, session_id: str
+@pytest.mark.parametrize(
+    "unknown_callback_id",
+    [
+        pytest.param(str(uuid.uuid4()), id="uuid"),
+        pytest.param("not-a-uuid", id="non-uuid"),
+    ],
+)
+async def test_an_answer_to_a_callback_the_target_does_not_know_is_not_found(
+    vibe_client: AppServerClient, session_id: str, unknown_callback_id: str
 ) -> None:
-    """A known gap: the target's refusal is untyped, so Vibe cannot say not found."""
+    """Unknown callback IDs return NOT_FOUND, matching local Sessions."""
     # Do
     error = await refused(
         vibe_client.request(
-            "callback/result", _approval(session_id, str(uuid.uuid4()), "approve")
+            "callback/result", _approval(session_id, unknown_callback_id, "approve")
         )
     )
 
     # Assert
-    assert error.code is ProtocolErrorCode.INTERNAL_ERROR
+    assert error.code is ProtocolErrorCode.NOT_FOUND
 
 
 @pytest.mark.asyncio
@@ -7267,42 +10783,6 @@ async def test_an_open_target_session_is_archived_and_keeps_running(
         "again",
         "Done",
     ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "params"),
-    [
-        pytest.param(
-            "session/move",
-            lambda sid: SessionMoveParams(
-                session_id=sid, project=SessionMoveToNoProject()
-            ),
-            id="move",
-        ),
-        pytest.param(
-            "session/rewind",
-            lambda sid: SessionRewindParams(session_id=sid, entry_id="entry"),
-            id="rewind to a fork",
-        ),
-    ],
-)
-@pytest.mark.usefixtures("finished_turn")
-async def test_an_operation_not_routed_to_the_target_yet_is_refused(
-    vibe_client: AppServerClient,
-    session_id: str,
-    session_folder: Path,
-    method: str,
-    params: Callable[[str], ProtocolModel],
-) -> None:
-    """Refused rather than sent to the local runtime, and the Session is kept."""
-    # Do
-    error = await refused(vibe_client.request(method, params(session_id)))
-
-    # Assert
-    assert error.code is ProtocolErrorCode.NOT_IMPLEMENTED
-    assert error.data == {"reason": TARGET_RUNTIME_UNSUPPORTED}
-    assert (session_folder / "meta.json").is_file()
 
 
 async def _fork(
@@ -7357,6 +10837,38 @@ async def test_a_fork_runs_on_the_target_with_the_sources_conversation(
     meta = _meta(tmp_path / "sessions" / "unified" / fork_id)
     assert meta["runtime"] == "target"
     assert forked.state.session.cwd == str(workspace)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("finished_turn")
+@pytest.mark.parametrize(
+    ("attach", "at_message"),
+    [(True, False), (False, False), (False, True)],
+    ids=["fork", "branch", "fork-at-a-message"],
+)
+async def test_a_fork_keeps_its_sources_session_id_suffix(
+    vibe_client: AppServerClient, session_id: str, attach: bool, at_message: bool
+) -> None:
+    """Data groups a Session with its forks by the last 12 characters of its ID."""
+    # Prepare
+    entry_id = (
+        _user_entry_id(await read_session(vibe_client, session_id), "hi")
+        if at_message
+        else None
+    )
+
+    # Do
+    forked = await _fork(vibe_client, session_id, entry_id=entry_id, attach=attach)
+    fork_id = forked.state.session.id
+    refork_id = (await _fork(vibe_client, fork_id, attach=attach)).state.session.id
+
+    # Assert
+    assert fork_id != session_id
+    assert str(uuid.UUID(fork_id)) == fork_id
+    assert fork_id[-12:] == session_id[-12:]
+    assert refork_id not in {session_id, fork_id}
+    assert str(uuid.UUID(refork_id)) == refork_id
+    assert refork_id[-12:] == session_id[-12:]
 
 
 @pytest.mark.asyncio
@@ -8311,6 +11823,61 @@ async def test_an_mcp_server_that_failed_is_connected_again_at_a_later_turn(
     await vibe_client.request("mcp/refresh", {"sessionId": session_id})
     await _run_answering(vibe_client, session_id, "echo pong", "approve")
     assert "pong" in _last_tool_result(target_model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_mcp_backoff", "mcp_server")
+async def test_an_mcp_server_waiting_for_sign_in_is_not_reported_to_the_model(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+) -> None:
+    # As on a local Session: the model is told nothing about a server waiting
+    # for sign-in, before or after it signs in and out, nor once the Session
+    # reopens, and gets its tools once signed in. Sign-out first suspends the
+    # server (`disabled`), and the runtime lists it in that state: kept as is.
+    signed_in = False
+    state = TargetSessionMCP._state  # pyright: ignore[reportPrivateUsage]
+
+    def _state(self: TargetSessionMCP, name: str) -> MCPSourceState | None:
+        found = state(self, name)
+        if found is None or signed_in or found.status == "disabled":
+            return found
+        return MCPSourceState(name=name, status="needs_auth")
+
+    async def _sign(service: MCPAuthenticationService, name: str, **kwargs: Any) -> str:
+        nonlocal signed_in
+        signed_in = "on_url" in kwargs
+        return service.descriptor_revision(
+            name, principal_scope=kwargs.get("principal_scope")
+        )
+
+    monkeypatch.setattr(TargetSessionMCP, "_state", _state)
+    monkeypatch.setattr(MCPAuthenticationService, "login", _sign)
+    monkeypatch.setattr(MCPAuthenticationService, "logout", _sign)
+    done = backend_contract_mistral_response("Done")
+    echo = _echo_call(backend_contract_mistral_response)
+    target_model.mock(side_effect=[done, echo, done, done, done])
+    await _run_turn(vibe_client, session_id, "hi")
+    await vibe_client.request("mcp/login", {"sessionId": session_id, "name": "fake"})
+    await _run_answering(vibe_client, session_id, "echo pong", "approve")
+    assert "pong" in _last_tool_result(target_model)
+    await vibe_client.request("mcp/logout", {"sessionId": session_id, "name": "fake"})
+    await _run_turn(vibe_client, session_id, "hi again")
+    await stop_session(vibe_client, session_id)
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        await _run_turn(client, session_id, "hi reopened")
+
+    sent = [call.request.content.decode() for call in target_model.calls]
+    assert not [
+        s
+        for s in sent
+        if "sign-in" in s or "cannot reach" in s or "available again" in s
+    ]
 
 
 @pytest.mark.asyncio
@@ -9403,7 +12970,7 @@ async def _streamed_effect(incoming: AsyncIterator[object]) -> dict[str, Any]:
         pending[str(entry["id"])] = entry
 
 
-@pytest.mark.parametrize(("exit_code", "status"), [(0, "completed"), (3, "failed")])
+@pytest.mark.parametrize(("exit_code", "success"), [(0, True), (3, False)])
 @pytest.mark.asyncio
 async def test_a_commands_output_reaches_the_history_list_and_the_stream(
     vibe_client: AppServerClient,
@@ -9411,11 +12978,12 @@ async def test_a_commands_output_reaches_the_history_list_and_the_stream(
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     exit_code: int,
-    status: str,
+    success: bool,
 ) -> None:
     """Headless `--output json` prints the history list; `--output streaming`,
     the streamed entries. Both carry the command's output, as on the local
-    runtime, even when the command fails.
+    runtime, even when the command fails: a call that completed, which its
+    display marks unsuccessful.
     """
     # Prepare
     session_id = await _start_auto_approved(vibe_client, workspace)
@@ -9444,7 +13012,8 @@ async def test_a_commands_output_reaches_the_history_list_and_the_stream(
     assert isinstance(listed, dict)
     [effect] = [entry for entry in listed["items"] if entry["type"] == "effect"]
     for state in (effect["state"], streamed["state"]):
-        assert (state["status"], state["outputText"]) == (status, "out\nerr\n")
+        assert (state["status"], state["outputText"]) == ("completed", "out\nerr\n")
+        assert state["display"]["success"] is success
         assert state["output"]["stderr"] == "err\n"
 
 
@@ -9782,7 +13351,7 @@ async def test_a_subagent_calls_the_model_with_its_roots_credential(
     # Prepare
     monkeypatch.delenv("MISTRAL_API_KEY")
     monkeypatch.setattr(
-        api_keys,
+        keyring_reads,
         "get_api_key_from_keyring",
         lambda env_key, **_: "keyring-key" if env_key == "MISTRAL_API_KEY" else None,
     )
@@ -9803,6 +13372,167 @@ async def test_a_subagent_calls_the_model_with_its_roots_credential(
     # Assert
     [child_call] = [call for call in target_model.calls if _is_child_call(call.request)]
     assert child_call.request.headers["authorization"] == "Bearer keyring-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_on_other_provider")
+async def test_a_subagent_spawned_before_its_root_moves_provider_keeps_its_key(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """It still calls the endpoint it was spawned on, so it keeps that
+    provider's key, not the one its root moved to.
+    """
+    # Prepare
+    build = backend_contract_mistral_response
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        last = json.loads(request.content)["messages"][-1]
+        if _is_child_call(request):
+            return build("child again" if "follow up" in str(last) else "child done")
+        if last.get("role") == "tool":
+            return build("done")
+        if "ask again" in str(last.get("content")):
+            return _tool_call(
+                build,
+                "run_typescript",
+                {
+                    "code": "return await tools.agents.send_message("
+                    "{agent_path:'helper',message:'follow up'});"
+                },
+            )
+        return _spawn_call(build)
+
+    target_model.mock(side_effect=answer)
+    await _run_turn(vibe_client, session_id, "delegate")
+    await _settled(vibe_client, session_id)
+    [spawned] = [call for call in target_model.calls if _is_child_call(call.request)]
+    picked = await _pick_model(vibe_client, session_id, "alternate", session_only=True)
+
+    # Do
+    await _run_turn(vibe_client, session_id, "ask again")
+    await _settled(vibe_client, session_id)
+
+    # Assert
+    assert picked.status == RuntimeMutationStatus.APPLIED
+    child_calls = [
+        call.request
+        for call in target_model.calls
+        if _is_child_call(call.request) and "follow up" in call.request.content.decode()
+    ]
+    assert child_calls
+    assert {request.headers["authorization"] for request in child_calls} == {
+        spawned.request.headers["authorization"]
+    }
+    assert spawned.request.headers["authorization"] != "Bearer other-key"
+    root_calls = [
+        call.request
+        for call in target_model.calls
+        if not _is_child_call(call.request)
+        and "ask again" in call.request.content.decode()
+    ]
+    assert {request.headers["authorization"] for request in root_calls} == {
+        "Bearer other-key"
+    }
+
+
+@pytest.fixture
+def quick_idle_unload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sessions leave the target's memory 0.1 s after they go idle, and load
+    again at their next command.
+    """
+    reads = _target_tail_reads.TAIL_READS
+    assert reads is not None
+    policy = dataclasses.replace(reads.residency_policy, idle_timeout_seconds=0.1)
+    monkeypatch.setattr(
+        _target_tail_reads,
+        "TAIL_READS",
+        dataclasses.replace(reads, residency_policy=policy),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_on_other_provider", "quick_idle_unload")
+async def test_a_session_loaded_again_after_idle_moves_provider_with_its_key(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A root loaded again is no subagent: it runs on the credential it moves
+    to, not the one it was loaded with.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    await _run_turn(vibe_client, session_id, "hi")
+    await asyncio.sleep(1)
+
+    # Do
+    picked = await _pick_model(vibe_client, session_id, "alternate", session_only=True)
+    await _run_turn(vibe_client, session_id, "again")
+
+    # Assert
+    assert picked.status == RuntimeMutationStatus.APPLIED
+    assert _sent_model(target_model) == "other-model"
+    headers = target_model.calls.last.request.headers
+    assert headers["authorization"] == "Bearer other-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_on_other_provider", "quick_idle_unload")
+async def test_a_subagent_loaded_again_after_its_root_moved_keeps_its_key(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """Loaded again after its root moved to another provider in the same
+    folder, it still calls the endpoint it was spawned on, with that key.
+    """
+    # Prepare
+    build = backend_contract_mistral_response
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        last = json.loads(request.content)["messages"][-1]
+        if _is_child_call(request):
+            return build("child again" if "follow up" in str(last) else "child done")
+        if last.get("role") == "tool":
+            return build("done")
+        if "ask again" in str(last.get("content")):
+            return _tool_call(
+                build,
+                "run_typescript",
+                {
+                    "code": "return await tools.agents.send_message("
+                    "{agent_path:'helper',message:'follow up'});"
+                },
+            )
+        return _spawn_call(build)
+
+    target_model.mock(side_effect=answer)
+    await _run_turn(vibe_client, session_id, "delegate")
+    await _settled(vibe_client, session_id)
+    [spawned] = [call for call in target_model.calls if _is_child_call(call.request)]
+    await _pick_model(vibe_client, session_id, "alternate", session_only=True)
+    await asyncio.sleep(1)
+
+    # Do
+    await _run_turn(vibe_client, session_id, "ask again")
+    await _settled(vibe_client, session_id)
+
+    # Assert
+    child_calls = [
+        call.request
+        for call in target_model.calls
+        if _is_child_call(call.request) and "follow up" in call.request.content.decode()
+    ]
+    assert child_calls
+    assert {request.headers["authorization"] for request in child_calls} == {
+        spawned.request.headers["authorization"]
+    }
+    assert spawned.request.headers["authorization"] != "Bearer other-key"
 
 
 def _offers_subagents(request: httpx.Request) -> bool:
@@ -10300,6 +14030,7 @@ async def test_a_resume_that_interrupts_the_left_turn_ends_a_subagents_turn(
         backend_contract_mistral_response,
         backend_contract_gated_mistral_response,
     )
+    calls = _child_calls(target_model)
     opened = _record_opened_sessions(monkeypatch)
     resume = SessionResumeParams(session_id=session_id, interrupt_left_turn=True)
 
@@ -10323,6 +14054,7 @@ async def test_a_resume_that_interrupts_the_left_turn_ends_a_subagents_turn(
     assert [
         (turn.status, getattr(turn.termination, "reason", None)) for turn in child_turns
     ] == [("terminated", _target_session_store._LEFT_TURN_INTERRUPTED)]
+    assert _child_calls(target_model) == calls
     assert [session.ended_left_turn for session in opened] == [True]
 
 
@@ -10528,16 +14260,14 @@ def _write_user_skill(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("alternate_model")
-async def test_a_declared_subagent_gets_only_skills_its_root_runs(
+async def test_a_declared_subagent_gets_skills_added_after_session_start(
     vibe_client: AppServerClient,
     workspace: Path,
     config_dir: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    """A skill written after the Session started, which its root does not
-    run, is not offered to the subagent either, after a reload.
-    """
+    """A skill written after the Session started reaches its subagents after reload."""
     # Prepare
     _write_user_skill(config_dir)
     _declare_reviewer(config_dir, 'disabled_skills = ["other"]')
@@ -10571,7 +14301,7 @@ async def test_a_declared_subagent_gets_only_skills_its_root_runs(
     ]
     sent = child_call.content.decode()
     assert "Review a diff for defects." in sent
-    assert "Written after the Session started." not in sent
+    assert "Written after the Session started." in sent
 
 
 @pytest.mark.parametrize("declared_in", ["the new folder", "the old folder only"])
@@ -10647,31 +14377,88 @@ async def test_a_moved_session_offers_the_agent_types_of_its_new_folder(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("alternate_model")
-async def test_a_skill_added_to_a_session_started_without_skills_reloads(
+async def test_a_skill_added_or_turned_off_during_a_target_session_reaches_the_model(
     vibe_client: AppServerClient,
     workspace: Path,
     config_dir: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    """A Session started without skills keeps them off, its agent types too:
-    one whose profile filters skills does not fail the reload.
-    """
+    """A skill added or turned off mid-session appears and disappears on the next Turn."""
     # Prepare
     _declare_reviewer(config_dir, 'disabled_skills = ["other"]')
     target_model.mock(return_value=backend_contract_mistral_response("Hello"))
     session_id = await _start_auto_approved(vibe_client, workspace)
     await _run_turn(vibe_client, session_id, "first")
-    _write_user_skill(config_dir)
+    first_sent = target_model.calls[-1].request.content.decode()
 
-    # Do
+    # Do: add a skill and reload
+    _write_user_skill(config_dir)
     await vibe_client.request(
         "config/reload", ConfigReloadParams(session_id=session_id)
     )
-    ending = await _turn_ending(vibe_client, session_id, "second")
+    second_ending = await _turn_ending(vibe_client, session_id, "second")
+    second_sent = target_model.calls[-1].request.content.decode()
+
+    # Do: turn the skill off
+    await vibe_client.request(
+        "skills/setEnabled",
+        SkillsSetEnabledParams(
+            session_id=session_id, name="code-review", enabled=False
+        ),
+    )
+    third_ending = await _turn_ending(vibe_client, session_id, "third")
+    third_sent = target_model.calls[-1].request.content.decode()
 
     # Assert
-    assert ending == ("completed", None)
+    assert second_ending == ("completed", None)
+    assert third_ending == ("completed", None)
+    assert "Review a diff for defects." not in first_sent
+    assert "Review a diff for defects." in second_sent
+    assert "Review a diff for defects." not in third_sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_model")
+async def test_a_resumed_target_session_picks_up_added_and_disabled_skills(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """Resuming a target Session syncs skills added or disabled on disk."""
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Hello"))
+    session_id = await _start_auto_approved(vibe_client, workspace)
+    await _run_turn(vibe_client, session_id, "first")
+    first_sent = target_model.calls[-1].request.content.decode()
+
+    # Do: add a skill and resume
+    _write_user_skill(config_dir)
+    await vibe_client.request(
+        "session/resume", SessionResumeParams(session_id=session_id)
+    )
+    second_ending = await _turn_ending(vibe_client, session_id, "second")
+    second_sent = target_model.calls[-1].request.content.decode()
+
+    # Do: disable the skill in config.toml and resume
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["disabled_skills"] = ["code-review"]
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    await vibe_client.request(
+        "session/resume", SessionResumeParams(session_id=session_id)
+    )
+    third_ending = await _turn_ending(vibe_client, session_id, "third")
+    third_sent = target_model.calls[-1].request.content.decode()
+
+    # Assert
+    assert second_ending == ("completed", None)
+    assert third_ending == ("completed", None)
+    assert "Review a diff for defects." not in first_sent
+    assert "Review a diff for defects." in second_sent
+    assert "Review a diff for defects." not in third_sent
 
 
 @pytest.mark.asyncio
@@ -10928,6 +14715,33 @@ async def test_a_declared_subagents_ask_tool_prompts_the_client(
     assert "secret-notes" in _tool_results(last_child_call)[-1]
 
 
+_OTHER_ENDPOINT = "https://other.example/v1"
+
+
+@pytest.fixture
+def other_endpoint(respx_mock: respx.MockRouter) -> respx.Route:
+    """The completion route of ``_OTHER_ENDPOINT``; script it with ``mock``."""
+    respx_mock.get(url__regex=rf"{_OTHER_ENDPOINT}/models/.*").mock(
+        return_value=httpx.Response(
+            200, json={"id": "model", "max_context_length": 128_000}
+        )
+    )
+    return respx_mock.post(f"{_OTHER_ENDPOINT}/chat/completions")
+
+
+def _alternate_compacting_early(config_dir: Path, provider: str) -> None:
+    """The ``alternate`` model on ``provider``, compacting above 60,000 tokens."""
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["models"].append({
+        "name": "alternate-model",
+        "provider": provider,
+        "alias": "alternate",
+        "auto_compact_threshold": 60_000,
+    })
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
 @pytest.fixture
 def alternate_on_other_provider(
     config_dir: Path, monkeypatch: pytest.MonkeyPatch
@@ -10952,40 +14766,223 @@ def alternate_on_other_provider(
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
 
+@pytest.fixture(
+    params=[_OTHER_ENDPOINT, f"{MISTRAL_BASE_URL}/v1"],
+    ids=["another endpoint", "the same endpoint"],
+)
+def compacting_alternate_on_other_provider(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> str:
+    """The ``alternate`` model on another Mistral provider, with its own key, at
+    the endpoint the parameter names; set before the app server starts, which
+    reads the models then. Returns that endpoint.
+    """
+    monkeypatch.setenv("OTHER_API_KEY", "other-key")
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["providers"].append({
+        "name": "other",
+        "api_base": request.param,
+        "api_key_env_var": "OTHER_API_KEY",
+        "backend": "mistral",
+    })
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    _alternate_compacting_early(config_dir, "other")
+    return request.param
+
+
+@pytest.fixture
+def alternate_on_roots_provider(config_dir: Path) -> None:
+    """The ``alternate`` model on the Session's provider; set before the app
+    server starts.
+    """
+    _alternate_compacting_early(config_dir, "mistral")
+
+
+def _is_compaction(request: httpx.Request) -> bool:
+    *_, last = json.loads(request.content)["messages"]
+    return "CONTEXT CHECKPOINT COMPACTION" in str(last.get("content"))
+
+
+def _compacting_reviewer(
+    build: Callable[..., httpx.Response], *, spawn: str = 'config_name:"reviewer"'
+) -> Callable[[httpx.Request], httpx.Response]:
+    """The model, on any endpoint: the root spawns a subagent with ``spawn``,
+    the reviewer by default; the subagent's first call fills its context past
+    its threshold, so its next call compacts first; a compaction answers a
+    summary.
+    """
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_compaction(request):
+            return build("<summary>reviewing</summary>")
+        if _is_child_call(request):
+            if _has_tool_result(request):
+                return build("reviewed")
+            return build(
+                "",
+                tool_calls=[
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_typescript",
+                            "arguments": json.dumps({"code": 'return "ok";'}),
+                        },
+                    }
+                ],
+                completion_tokens=65_000,
+            )
+        if _has_tool_result(request):
+            return build("delegated")
+        return _spawn_call(build, extra=spawn)
+
+    return answer
+
+
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("alternate_on_other_provider")
-async def test_an_agent_type_on_another_mistral_provider_is_not_offered(
+async def test_a_subagent_on_another_mistral_provider_compacts_there_with_its_key(
+    compacting_alternate_on_other_provider: str,
+    vibe_client: AppServerClient,
+    workspace: Path,
+    config_dir: Path,
+    target_model: respx.Route,
+    other_endpoint: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: The agent type ``reviewer`` on a model of another Mistral
+        provider, with its own key, at another endpoint or at the root's.
+    *Do*: Spawn it, and let its context cross its threshold.
+    *Assert*: It compacts once, on its own model, at its provider's endpoint,
+        with its provider's key; the root calls with its own key.
+    """
+    # Prepare
+    _declare_reviewer(config_dir)
+    answer = _compacting_reviewer(backend_contract_mistral_response)
+    target_model.mock(side_effect=answer)
+    other_endpoint.mock(side_effect=answer)
+    session_id = await _start_auto_approved(vibe_client, workspace)
+
+    # Do
+    await _run_turn(vibe_client, session_id, "delegate")
+    await _settled(vibe_client, session_id)
+
+    # Assert
+    calls = [call.request for call in [*target_model.calls, *other_endpoint.calls]]
+    [compaction] = [call for call in calls if _is_compaction(call)]
+    assert (
+        str(compaction.url)
+        == f"{compacting_alternate_on_other_provider}/chat/completions"
+    )
+    assert compaction.headers["authorization"] == "Bearer other-key"
+    assert json.loads(compaction.content)["model"] == "alternate-model"
+    # The subagent calls only its provider's endpoint, with its provider's key;
+    # the root never does.
+    assert all(_is_child_call(call.request) for call in other_endpoint.calls)
+    assert {
+        (str(call.url), call.headers["authorization"])
+        for call in calls
+        if _is_child_call(call)
+    } == {
+        (
+            f"{compacting_alternate_on_other_provider}/chat/completions",
+            "Bearer other-key",
+        )
+    }
+    assert {
+        call.headers["authorization"] for call in calls if not _is_child_call(call)
+    } == {"Bearer mock"}
+
+
+@pytest.fixture
+def root_compacting_on_summary(config_dir: Path) -> None:
+    """The root compacting on ``summary-model`` of its provider, apart from its
+    own model; set before the app server starts.
+    """
+    _configure(
+        config_dir,
+        compaction_model={
+            "name": "summary-model",
+            "provider": "mistral",
+            "alias": "summary",
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("alternate_on_roots_provider", "root_compacting_on_summary")
+async def test_a_subagent_on_its_roots_provider_compacts_on_its_own_model(
     vibe_client: AppServerClient,
     workspace: Path,
     config_dir: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    """A known difference: its subagent would compact on the root's Mistral
-    endpoint with its own provider's key, so the root's key never leaves and
-    the type is not declared.
+    """*Prepare*: The agent type ``reviewer`` on another model of the root's
+        provider; the root compacts on a separate ``summary-model``.
+    *Do*: Spawn it, and let its context cross its threshold.
+    *Assert*: It compacts on its own model, not the root's compaction model.
     """
     # Prepare
     _declare_reviewer(config_dir)
-    build = backend_contract_mistral_response
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        if _is_child_call(request):
-            return build("reviewed")
-        if _has_tool_result(request):
-            return build("could not")
-        return _spawn_call(build, extra='config_name:"reviewer"')
-
-    target_model.mock(side_effect=answer)
+    target_model.mock(
+        side_effect=_compacting_reviewer(backend_contract_mistral_response)
+    )
     session_id = await _start_auto_approved(vibe_client, workspace)
 
     # Do
     await _run_turn(vibe_client, session_id, "delegate")
+    await _settled(vibe_client, session_id)
 
     # Assert
-    assert not any(_is_child_call(call.request) for call in target_model.calls)
-    last = target_model.calls.last.request
-    assert "No agent configuration named 'reviewer'" in _tool_results(last)[-1]
+    [compaction] = [
+        call.request for call in target_model.calls if _is_compaction(call.request)
+    ]
+    assert _is_child_call(compaction)
+    assert json.loads(compaction.content)["model"] == "alternate-model"
+
+
+@pytest.fixture
+def root_model_compacting_early(config_dir: Path) -> None:
+    """The root's own model compacting above 60,000 tokens; set before the app
+    server starts.
+    """
+    _configure(config_dir, {"auto_compact_threshold": 60_000})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("root_model_compacting_early", "root_compacting_on_summary")
+async def test_a_subagent_on_no_model_of_its_own_compacts_on_its_roots_model(
+    vibe_client: AppServerClient,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: A root compacting on a separate ``summary-model``.
+    *Do*: Spawn a subagent naming no model, and let its context cross its
+        threshold.
+    *Assert*: It compacts once, on the model it runs on, the root's own, at the
+        root's endpoint, not on the root's compaction model.
+    """
+    # Prepare
+    target_model.mock(
+        side_effect=_compacting_reviewer(
+            backend_contract_mistral_response, spawn='instructions:"You help."'
+        )
+    )
+    session_id = await _start_auto_approved(vibe_client, workspace)
+
+    # Do
+    await _run_turn(vibe_client, session_id, "delegate")
+    await _settled(vibe_client, session_id)
+
+    # Assert
+    [compaction] = [
+        call.request for call in target_model.calls if _is_compaction(call.request)
+    ]
+    assert _is_child_call(compaction)
+    assert str(compaction.url) == f"{MISTRAL_BASE_URL}/v1/chat/completions"
+    assert json.loads(compaction.content)["model"] == "mistral-vibe-cli-latest"
 
 
 @pytest.fixture
@@ -11502,6 +15499,38 @@ async def test_target_pre_tool_blocks_and_post_tool_runs_with_hook_notices(
 
 
 @pytest.mark.asyncio
+async def test_a_notice_the_app_server_publishes_reaches_the_client_as_a_warning(
+    vibe_client: AppServerClient,
+    session_id: str,
+    finished_turn: str,
+    opened_backends: list[Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """*Prepare*: A target Session after a Turn, with a client subscribed.
+    *Do*: Publish a notice on the Session, as a refused model catalog does.
+    *Assert*: The client gets it as a ``warning``, with its message and code,
+        as from a local Session, and the app server logs it too.
+    """
+    # Prepare
+    (adapter,) = opened_backends
+    incoming = vibe_client.incoming()
+    try:
+        # Do
+        adapter._session.publish_notice(
+            "Model 'old' is no longer in the model list", level="error", code="retired"
+        )
+
+        # Assert
+        notice = await _next_message(incoming, Notification, "warning")
+    finally:
+        await incoming.aclose()
+    warning = ServerWarningParams.model_validate(notice.params).warning
+    assert warning.message == "Model 'old' is no longer in the model list"
+    assert warning.code == "retired"
+    assert "Model 'old' is no longer in the model list" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_target_lifecycle_and_prompt_hooks(
     vibe_client: AppServerClient,
     workspace: Path,
@@ -11744,6 +15773,145 @@ async def test_a_subagents_transcript_reads_by_its_session_id(
     # Assert
     assert read.state.session.id == child.id
     assert "child done" in _texts(read)
+
+
+@pytest.mark.asyncio
+async def test_a_running_subagent_is_interrupted_by_its_session_id(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """Vibe Desktop stops a subagent with ``turn/interrupt`` under its own ID."""
+    # Prepare
+    child_started, never = asyncio.Event(), asyncio.Event()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            return backend_contract_gated_mistral_response(
+                "child done", started=child_started, release=never
+            )
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(backend_contract_mistral_response)
+
+    target_model.mock(side_effect=answer)
+    await _run_turn(vibe_client, session_id, "delegate")
+    await asyncio.wait_for(child_started.wait(), timeout=10)
+    [child] = (await read_session(vibe_client, session_id)).state.child_sessions
+    status = (await read_session(vibe_client, child.id)).state.session.status
+    assert status.type == "running"
+
+    # Do
+    interrupted = await vibe_client.request(
+        "turn/interrupt",
+        TurnInterruptParams(
+            session_id=child.id, expected_turn_id=status.active_turn_id
+        ),
+    )
+    await _settled(vibe_client, session_id)
+    read = await vibe_client.request(
+        "session/subagents/read", {"sessionId": session_id}
+    )
+
+    # Assert
+    assert interrupted["accepted"] is True
+    assert [run["status"] for run in read["subagents"]] == ["interrupted"]
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_subagent_refuses_a_turn_as_its_roots_to_run(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """After a resume, a subagent is still its root's: as on a local Session,
+    a client's Turn on it is forbidden, not a Session that is not found.
+    """
+
+    # Prepare
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            return backend_contract_mistral_response("child done")
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(backend_contract_mistral_response)
+
+    target_model.mock(side_effect=answer)
+    await _run_turn(vibe_client, session_id, "delegate")
+    await _settled(vibe_client, session_id)
+    [child] = (await read_session(vibe_client, session_id)).state.child_sessions
+    await stop_session(vibe_client, session_id)
+
+    # Do
+    async with _another_client(process_services) as client:
+        await _resume(client, session_id)
+        transcript = await read_session(client, child.id)
+        with pytest.raises(AppServerResponseError) as refused:
+            await client.request(
+                "turn/start",
+                TurnStartParams(
+                    session_id=child.id, message=[TextContentBlock(text="hi")]
+                ),
+            )
+
+    # Assert
+    assert "child done" in _texts(transcript)
+    assert refused.value.error.code == ProtocolErrorCode.FORBIDDEN
+    assert refused.value.error.data == {
+        "reason": "child_model_owned",
+        "sessionId": child.id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_subagents_approval_a_client_cannot_show_is_denied(
+    target_model: respx.Route,
+    process_services: ProcessServices,
+    backend_contract_persistent_config: None,
+    workspace: Path,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """A client without approval prompts gets none: the subagent's call is
+    denied and it ends, rather than waiting on a prompt nobody sees.
+    """
+
+    # Prepare
+    def answer(request: httpx.Request) -> httpx.Response:
+        if _is_child_call(request):
+            if _has_tool_result(request):
+                return backend_contract_mistral_response("child done")
+            return _bash_call(backend_contract_mistral_response, "echo ran > child.txt")
+        if _has_tool_result(request):
+            return backend_contract_mistral_response("delegated")
+        return _spawn_call(backend_contract_mistral_response)
+
+    target_model.mock(side_effect=answer)
+    client = await connect_backend_contract_client(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(callback_kinds=[]),
+        process_services=process_services,
+    )
+
+    # Do
+    try:
+        started = SessionStartResponse.model_validate(
+            await client.request(
+                "session/start",
+                SessionStartParams(agent_config=AgentConfig(cwd=str(workspace))),
+            )
+        )
+        session_id = started.state.session.id
+        await _run_turn(client, session_id, "delegate")
+        await _settled(client, session_id)
+    finally:
+        await client.close()
+
+    # Assert
+    assert not (workspace / "child.txt").exists()
 
 
 def _user_messages(read: SessionReadResponse) -> list[PublicMessageEntry]:
@@ -12913,12 +17081,146 @@ async def test_in_place_rewind_on_a_target_session_truncates_history_and_keeps_s
 
 
 @pytest.mark.asyncio
-async def test_in_place_rewind_on_a_target_session_restores_written_files(
+async def test_a_rewind_into_a_new_session_leaves_the_target_source_whole(
+    vibe_client: AppServerClient,
+    session_id: str,
+    tmp_path: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: A target Session ran two Turns.
+    *Do*: Rewind it into a new Session at the second prompt, then run a Turn in
+    the new Session and one in the source.
+    *Assert*: The new target Session holds the first Turn only and takes PR
+    auto-fix over, the source keeps both Turns, and each continues on its own
+    history.
+    """
+    # Prepare
+    target_model.mock(
+        side_effect=[
+            backend_contract_mistral_response("first reply"),
+            backend_contract_mistral_response("second reply"),
+            backend_contract_mistral_response("revised reply"),
+            backend_contract_mistral_response("third reply"),
+        ]
+    )
+    await _run_turn(vibe_client, session_id, "first prompt")
+    await _run_turn(vibe_client, session_id, "second prompt")
+    second = _user_entry_id(
+        await read_session(vibe_client, session_id), "second prompt"
+    )
+    index = subscription_index()
+    await index.claim(session_id, "github.com/o/r/pull/1")
+
+    # Do
+    rewound = SessionRewindResponse.model_validate(
+        await vibe_client.request(
+            "session/rewind",
+            SessionRewindParams(
+                session_id=session_id,
+                entry_id=second,
+                inplace=False,
+                restore_files=False,
+            ),
+        )
+    )
+    fork_id = rewound.state.session.id
+    owners = await index.owners()
+    await _run_turn(vibe_client, fork_id, "revised prompt")
+    fork = await read_session(vibe_client, fork_id)
+    await _resume(vibe_client, session_id)
+    await _run_turn(vibe_client, session_id, "third prompt")
+    source = await read_session(vibe_client, session_id)
+
+    # Assert
+    assert rewound.message == "second prompt"
+    assert fork_id != session_id
+    assert _texts(SessionReadResponse(state=rewound.state)) == [
+        "first prompt",
+        "first reply",
+    ]
+    assert _meta(tmp_path / "sessions" / "unified" / fork_id)["runtime"] == "target"
+    assert owners == {"github.com/o/r/pull/1": fork_id}
+    assert _texts(fork) == [
+        "first prompt",
+        "first reply",
+        "revised prompt",
+        "revised reply",
+    ]
+    assert _texts(source) == [
+        "first prompt",
+        "first reply",
+        "second prompt",
+        "second reply",
+        "third prompt",
+        "third reply",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_rewind_into_a_new_session_leaves_no_target_fork(
+    vibe_client: AppServerClient,
+    session_id: str,
+    tmp_path: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    """*Prepare*: A target Session compacted after its first Turn.
+    *Do*: Rewind it into a new Session at its first prompt.
+    *Assert*: Refused as an in-place rewind would be, and no new Session is
+    left: the source keeps its pull requests' auto-fix.
+    """
+    # Prepare
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+    await _run_turn(vibe_client, session_id, "first")
+    await _run_turn(vibe_client, session_id, "second")
+    await vibe_client.request(
+        "session/compact", SessionCompactParams(session_id=session_id)
+    )
+    await _run_turn(vibe_client, session_id, "third")
+    first = _user_entry_id(await read_session(vibe_client, session_id), "first")
+    index = subscription_index()
+    await index.claim(session_id, "github.com/o/r/pull/1")
+
+    # Do
+    error = await refused(
+        vibe_client.request(
+            "session/rewind",
+            SessionRewindParams(
+                session_id=session_id,
+                entry_id=first,
+                inplace=False,
+                restore_files=False,
+            ),
+        )
+    )
+
+    # Assert
+    assert error.code is ProtocolErrorCode.CONFLICT
+    assert error.data == {
+        "harnessCode": "rewind_rejected",
+        "reason": "before_compaction",
+    }
+    assert [
+        folder.name
+        for folder in (tmp_path / "sessions" / "unified").iterdir()
+        if folder.is_dir()
+    ] == [session_id]
+    assert await index.owners() == {"github.com/o/r/pull/1": session_id}
+    assert _texts(await read_session(vibe_client, session_id))[-2:] == ["third", "Done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inplace", [True, False], ids=["in place", "into a new session"]
+)
+async def test_rewind_on_a_target_session_restores_written_files(
     vibe_client: AppServerClient,
     process_session: str,
     workspace: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
+    inplace: bool,
 ) -> None:
     # Prepare
     session_id = process_session
@@ -12987,7 +17289,7 @@ async def test_in_place_rewind_on_a_target_session_restores_written_files(
             SessionRewindParams(
                 session_id=session_id,
                 entry_id=second_user.id,
-                inplace=True,
+                inplace=inplace,
                 restore_files=True,
             ),
         )
@@ -13002,11 +17304,15 @@ async def test_in_place_rewind_on_a_target_session_restores_written_files(
 
 
 @pytest.mark.asyncio
-async def test_in_place_rewind_on_a_target_session_refuses_while_background_processes_run(
+@pytest.mark.parametrize(
+    "inplace", [True, False], ids=["in place", "into a new session"]
+)
+async def test_rewind_on_a_target_session_refuses_while_background_processes_run(
     vibe_client: AppServerClient,
     process_session: str,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
+    inplace: bool,
 ) -> None:
     # Prepare
     session_id = process_session
@@ -13031,7 +17337,7 @@ async def test_in_place_rewind_on_a_target_session_refuses_while_background_proc
             SessionRewindParams(
                 session_id=session_id,
                 entry_id=user_entry.id,
-                inplace=True,
+                inplace=inplace,
                 restore_files=False,
             ),
         )
@@ -13099,11 +17405,15 @@ async def test_in_place_rewind_on_a_target_session_with_stop_background_processe
 
 
 @pytest.mark.asyncio
-async def test_in_place_rewind_on_a_target_session_translates_goal_set_notice_anchor(
+@pytest.mark.parametrize(
+    "inplace", [True, False], ids=["in place", "into a new session"]
+)
+async def test_rewind_on_a_target_session_translates_goal_set_notice_anchor(
     vibe_client: AppServerClient,
     session_id: str,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
+    inplace: bool,
 ) -> None:
     # Prepare
     target_model.mock(
@@ -13151,7 +17461,7 @@ async def test_in_place_rewind_on_a_target_session_translates_goal_set_notice_an
             SessionRewindParams(
                 session_id=session_id,
                 entry_id=goal_set.id,
-                inplace=True,
+                inplace=inplace,
                 restore_files=False,
             ),
         )
@@ -13159,7 +17469,7 @@ async def test_in_place_rewind_on_a_target_session_translates_goal_set_notice_an
 
     # Assert
     assert rewound.message == "/goal Ship the fix"
-    assert rewound.state.session.id == session_id
+    assert (rewound.state.session.id == session_id) is inplace
     rewound_texts = [
         entry.text
         for entry in (rewound.state.history or [])
@@ -13614,3 +17924,274 @@ async def test_a_target_session_is_not_cleared_while_a_turn_runs(
     assert error.code is ProtocolErrorCode.CONFLICT
     assert read.state.session.id == session_id
     assert _meta(session_folder)["cleared_into"] is None
+
+
+@pytest.fixture
+def text_only_models(config_dir: Path) -> None:
+    path = config_dir / "config.toml"
+    cfg = tomllib.loads(path.read_text(encoding="utf-8"))
+    models = [
+        {"name": "vision-model", "alias": "vision", "supports_images": True},
+        {"name": "custom-text-model", "alias": "custom-text", "supports_images": False},
+        {"name": "zai-glm-5", "alias": "known-text"},
+    ]
+    cfg["models"] = [{"provider": "mistral", **m} for m in models]
+    cfg["active_model"] = "vision"
+    path.write_text(tomli_w.dumps(cfg), encoding="utf-8")
+
+
+@asynccontextmanager
+async def _image_warnings(client: AppServerClient) -> AsyncIterator[list[str]]:
+    codes, inc = [], client.incoming()
+
+    async def pump() -> None:
+        async for m in inc:
+            if isinstance(m, Notification) and m.method == "warning":
+                w = (m.params or {}).get("warning")
+                if isinstance(w, dict) and w.get("code") == "images_replaced":
+                    codes.append("images_replaced")
+
+    task = asyncio.create_task(pump())
+    try:
+        yield codes
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        await inc.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("text_only_models")
+@pytest.mark.parametrize("retain", [True, False], ids=["retained", "dropped"])
+async def test_text_only_model_image_warning_across_compaction(
+    vibe_client: AppServerClient,
+    session_id: str,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    retain: bool,
+) -> None:
+    shot, res = workspace / "shot.png", backend_contract_mistral_response
+    shot.write_bytes(_PNG)
+    if retain:
+        target_model.mock(return_value=res("Summary."))
+    else:
+        call = _tool_call(res, "read_file", {"path": str(shot)})
+        target_model.mock(side_effect=[call, *(res("ok") for _ in range(4))])
+
+    async def compact() -> None:
+        req = SessionCompactParams(session_id=session_id)
+        await vibe_client.request("session/compact", req)
+        await until_idle(vibe_client, session_id)
+
+    async def wait_n(items: list[str], n: int) -> None:
+        async with asyncio.timeout(5.0):
+            while len(items) < n:
+                await asyncio.sleep(0.01)
+
+    async with _image_warnings(vibe_client) as warnings:
+        if retain:
+            req = _desktop_image_turn(session_id, shot)
+            await vibe_client.request("turn/start", req)
+            await until_idle(vibe_client, session_id)
+        else:
+            await _run_turn(vibe_client, session_id, "read shot.png")
+            await _run_turn(vibe_client, session_id, "text only")
+            await _pick_model(vibe_client, session_id, "custom-text", session_only=True)
+            await wait_n(warnings, 1)
+            await _pick_model(vibe_client, session_id, "vision", session_only=True)
+        await compact()
+        assert len(warnings) == (0 if retain else 1)
+        plan = (
+            [(1, "custom-text"), (2, "custom-text"), (3, "known-text")]
+            if retain
+            else [(1, "custom-text")]
+        )
+        for n, alias in plan:
+            if n > 1:
+                await _pick_model(vibe_client, session_id, "vision", session_only=True)
+            await _pick_model(vibe_client, session_id, alias, session_only=True)
+            await wait_n(warnings, n)
+            await asyncio.sleep(0.05)
+            assert len(warnings) == n
+        if retain:
+            await _run_turn(vibe_client, session_id, "keep going")
+            await compact()
+            await _run_turn(vibe_client, session_id, "after compact")
+
+    await stop_session(vibe_client, session_id)
+    reopens = [(1, True, "vision"), (0, False, None)] if retain else [(0, True, None)]
+    for expect, turn, next_model in reopens:
+        async with _another_client(process_services) as c:
+            async with _image_warnings(c) as rw:
+                await _resume(c, session_id)
+                if expect:
+                    await wait_n(rw, expect)
+                if turn:
+                    await _run_turn(c, session_id, "follow up")
+                await asyncio.sleep(0.05)
+                assert len(rw) == expect
+            if next_model:
+                await _pick_model(c, session_id, next_model, session_only=True)
+            await stop_session(c, session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member", ["root", "subagent"])
+async def test_target_crash_recovery_cap(
+    member: str,
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    tmp_path: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    build = backend_contract_mistral_response
+    gated = backend_contract_gated_mistral_response
+    root, target = session_folder.parent, session_folder / "target"
+    owner: dict[str, Any] = {"entrypoint": "desktop", "user": "u-1"}
+    host = process_services.target_runtimes.for_storage_root(str(root.parent))
+    resume = {"sessionId": session_id, "interruptUnrecoverableLeftTurn": True}
+
+    async def _listed() -> list[str]:
+        items = await host.list_sessions(interrupted=True, owner=owner)
+        return [i.session.id for i in items]
+
+    @asynccontextmanager
+    async def _hold() -> AsyncIterator[asyncio.Event]:
+        s, r = asyncio.Event(), asyncio.Event()
+        target_model.mock(side_effect=[gated("held", started=s, release=r)])
+        try:
+            yield s
+        finally:
+            r.set()
+
+    turn_id: str | None = None
+    if member == "root":
+        async with _hold() as s:
+            turn_id = await _start_turn(vibe_client, session_id, "hi")
+            await asyncio.wait_for(s.wait(), timeout=10)
+            await stop_session(vibe_client, session_id)
+        assert session_id not in await _listed()
+        write_owner(session_folder, {**owner, "user": "u-2"})
+        assert session_id not in await _listed()
+        write_owner(session_folder, owner)
+        with SessionLease(root.parent, session_id):
+            assert session_id not in await _listed()
+        async with _another_client(process_services) as c:
+            assert not (await c.request("session/list", {"interrupted": True}))["items"]
+            lock = local_store.FileSessionLock(session_folder / TARGET_JOURNAL)
+            assert lock.acquire()
+            try:
+                await refused(c.request("session/resume", resume))
+            finally:
+                lock.release()
+        assert ra.recovery_attempts(target, turn_id) == 0
+    else:
+        await _leave_a_subagent_turn_running(
+            vibe_client, session_id, target_model, build, gated
+        )
+        write_owner(session_folder, owner)
+    for attempt in range(1, ra.MAX_RECOVERY_ATTEMPTS + 1):
+        assert session_id in await _listed()
+        snap = tmp_path / f"s{attempt}"
+        async with _hold() as s, _another_client(process_services) as c:
+            await c.request("session/resume", resume)
+            await asyncio.wait_for(s.wait(), timeout=10)
+            if turn_id is not None:
+                assert ra.recovery_attempts(target, turn_id) == attempt
+                if attempt == ra.MAX_RECOVERY_ATTEMPTS:
+                    await c.request("session/resume", resume)
+                    st = (await read_session(c, session_id)).state.session.status
+                    assert st.type == "running"
+            assert session_id not in await _listed()
+            shutil.copytree(root, snap, ignore=shutil.ignore_patterns("*.tmp"))
+            await stop_session(c, session_id)
+        shutil.rmtree(root)
+        shutil.copytree(snap, root)
+    assert session_id not in await _listed()
+    calls = target_model.call_count
+    target_model.mock(return_value=build("unexpected"))
+    async with _another_client(process_services) as c:
+        await c.request("session/resume", resume)
+        await (until_idle if turn_id is not None else _settled)(c, session_id)
+        if turn_id is not None:
+            turns = (await read_session(c, session_id)).state.turns or []
+            assert (turns[-1].id, turns[-1].status.value) == (turn_id, "interrupted")
+        assert target_model.call_count == calls
+        assert not list(root.rglob("recovery-attempts.json"))
+    assert session_id not in await _listed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset_via", ["stop", "shutdown", "complete"])
+async def test_target_recovery_count_resets(
+    reset_via: str,
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    waiting_turn: tuple[str, str],
+    process_services: ProcessServices,
+) -> None:
+    turn_id, cb = waiting_turn
+    await stop_session(vibe_client, session_id)
+    sidecar = session_folder / "target" / "recovery-attempts.json"
+    resume = {"sessionId": session_id, "interruptUnrecoverableLeftTurn": True}
+    teardown = False
+    try:
+        async with _another_client(process_services) as c:
+            await c.request("session/resume", resume)
+            assert ra.recovery_attempts(sidecar.parent, turn_id) == 1
+            if reset_via == "stop":
+                await stop_session(c, session_id)
+            elif reset_via == "shutdown":
+                await process_services.target_runtimes.close()
+            else:
+                await c.request("callback/result", _approval(session_id, cb, "approve"))
+                await until_idle(c, session_id)
+                for _ in range(100):
+                    if not sidecar.exists():
+                        break
+                    await asyncio.sleep(0.02)
+            assert not sidecar.exists()
+            teardown = reset_via == "shutdown"
+    except RuntimeError:
+        assert teardown
+
+
+@pytest.mark.asyncio
+async def test_saved_left_turns_walks_unsettled_idle_child(
+    vibe_client: AppServerClient,
+    session_id: str,
+    session_folder: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+) -> None:
+    b, g = backend_contract_mistral_response, backend_contract_gated_mistral_response
+    await _leave_a_subagent_turn_running(vibe_client, session_id, target_model, b, g)
+    j = session_folder / TARGET_JOURNAL
+    d = json.loads(j.read_text(encoding="utf-8"))
+    name, c = next(iter(d["children"].items()))
+    c["type"] = "idle"
+    j.write_text(json.dumps(d), encoding="utf-8")
+    t = _target_recovery.TargetRecoveryTracker(session_folder.parent, local_live=set)
+    assert await t.saved_left_turns(session_id) == []
+    call = {"name": "agents.send_message"}
+    act = {"action_id": "a", "turn_id": "t", "call_id": "c", "call": call}
+    msg = {
+        "action_id": "a",
+        "child_name": name,
+        "observed_turn_id": c["turn_id"],
+        "proposed_turn_id": "p",
+    }
+    d["abandonment_outbox"] = [{"pending": {"action": act}}]
+    d["pending_child_messages"] = {"a": msg}
+    d["pending_agent_mutations"] = {"a": "send_command"}
+    j.write_text(json.dumps(d), encoding="utf-8")
+    assert await t.saved_left_turns(session_id) == [(c["session_id"], c["turn_id"])]

@@ -19,11 +19,13 @@ use crate::core::features::programmatic_tool_calling::time_budget::{
     BUDGET_EXCEEDED, ProgramClock, budget_exceeded_error,
 };
 use crate::core::features::programmatic_tool_calling::{
-    CompletedProgramResult, ProgramContext, ProgramOutcome, ProgrammaticName, TypeScriptTool,
+    CompletedProgramResult, ProgramContext, ProgramOutcome, ProgrammaticName, RoundDeadline,
+    TypeScriptTool,
 };
 use crate::core::features::repeated_tool_failure::{
     self, ProgramCall, ProgramCalls, ProgramFailure,
 };
+use crate::core::helpers::json_len;
 use crate::core::hooks::{
     HookResult, PreToolCallOutput, hook_failure_tool_result, skipped_tool_result,
 };
@@ -77,6 +79,7 @@ enum ProgramToolResultDisposition {
     AwaitPostHook {
         call: ExternalToolCall,
         hook_binding_ids: Vec<String>,
+        duration_ms: Option<u64>,
     },
 }
 
@@ -115,6 +118,7 @@ enum ProgramInputTransition {
         action_id: String,
         hook_binding_ids: Vec<String>,
         result: ToolResult,
+        duration_ms: Option<u64>,
     },
     AwaitApprovalAfterPreHook {
         action_id: String,
@@ -135,6 +139,8 @@ pub(crate) enum ProgramInput {
     ToolResult {
         action_id: String,
         result: ToolResult,
+        /// How long the tool ran, when the Runtime measured it.
+        reported_duration_ms: Option<u64>,
     },
     ApprovalResult {
         action_id: String,
@@ -210,17 +216,14 @@ fn evaluate_program_round(
     let used_ms = clock.used_at(now_unix_ms);
     let budget_used = used_ms >= budget_ms;
     let execution_id = typescript_execution_id(context.message_count(), &call.id, round);
-    match code_mode::evaluate(EvaluationRequest {
-        partial_evaluation: &partial_evaluation,
-        tools: context.descriptors(),
-        agent_types: context.agent_types(),
-        execution_id: &execution_id,
+    match code_mode::evaluate(evaluation_request(
+        context,
+        &partial_evaluation,
+        &execution_id,
         round,
         determinism,
-        max_program_effects: context.settings().max_effects,
-        max_program_operations: context.settings().max_operations,
-        budget_error: budget_used.then(|| budget_exceeded_error(budget_ms, used_ms)),
-    })
+        budget_used.then(|| budget_exceeded_error(budget_ms, used_ms)),
+    ))
     .map_err(CoreError::invariant)?
     {
         EvaluationOutcome::PartialEvaluation {
@@ -831,19 +834,41 @@ fn printed_output(
     determinism: DeterminismContext,
 ) -> ProgramLogs {
     let execution_id = typescript_execution_id(context.message_count(), call_id, execution.round());
-    match code_mode::evaluate(EvaluationRequest {
-        partial_evaluation: execution.partial_evaluation(),
-        tools: context.descriptors(),
-        agent_types: context.agent_types(),
-        execution_id: &execution_id,
-        round: execution.round(),
+    match code_mode::evaluate(evaluation_request(
+        context,
+        execution.partial_evaluation(),
+        &execution_id,
+        execution.round(),
         determinism,
-        max_program_effects: context.settings().max_effects,
-        max_program_operations: context.settings().max_operations,
-        budget_error: None,
-    }) {
+        None,
+    )) {
         Ok(EvaluationOutcome::PartialEvaluation { logs, .. }) => logs,
         _ => ProgramLogs::default(),
+    }
+}
+
+/// The evaluation of one program round under the session's settings. Its
+/// deadline is shared with every other evaluation of the current `apply`.
+fn evaluation_request<'a>(
+    context: ProgramContext<'a>,
+    partial_evaluation: &'a PartialEvaluation,
+    execution_id: &'a str,
+    round: u32,
+    determinism: DeterminismContext,
+    budget_error: Option<Value>,
+) -> EvaluationRequest<'a> {
+    let settings = context.settings();
+    EvaluationRequest {
+        partial_evaluation,
+        tools: context.descriptors(),
+        agent_types: context.agent_types(),
+        execution_id,
+        round,
+        determinism,
+        max_program_effects: settings.max_effects,
+        max_program_operations: settings.max_operations,
+        budget_error,
+        deadline: RoundDeadline::for_current_apply(settings.round_deadline()),
     }
 }
 
@@ -1080,20 +1105,20 @@ impl ProgramExecution {
         &self,
         context: ProgramContext<'_>,
         action_id: &str,
+        reported_duration_ms: Option<u64>,
         now_unix_ms: u64,
     ) -> Option<ProgramToolResultDisposition> {
         let pending = self.pending_operation(action_id)?;
         let call = pending.call.clone();
+        let duration_ms = pending.result_duration_ms(reported_duration_ms, now_unix_ms);
         let hook_binding_ids = context.post_hook_binding_ids(&call);
         Some(if hook_binding_ids.is_empty() {
-            ProgramToolResultDisposition::Commit {
-                duration_ms: pending.run_duration_ms(now_unix_ms),
-                call,
-            }
+            ProgramToolResultDisposition::Commit { call, duration_ms }
         } else {
             ProgramToolResultDisposition::AwaitPostHook {
                 call,
                 hook_binding_ids,
+                duration_ms,
             }
         })
     }
@@ -1105,9 +1130,13 @@ impl ProgramExecution {
         now_unix_ms: u64,
     ) -> Result<ClassifiedProgramInput, CoreError> {
         match input {
-            ProgramInput::ToolResult { action_id, result } => {
+            ProgramInput::ToolResult {
+                action_id,
+                result,
+                reported_duration_ms,
+            } => {
                 let disposition = self
-                    .tool_result_disposition(context, &action_id, now_unix_ms)
+                    .tool_result_disposition(context, &action_id, reported_duration_ms, now_unix_ms)
                     .ok_or_else(|| {
                         CoreError::invariant("pending program tool operation was not found")
                     })?;
@@ -1132,13 +1161,16 @@ impl ProgramExecution {
                         }
                     }
                     ProgramToolResultDisposition::AwaitPostHook {
-                        hook_binding_ids, ..
+                        hook_binding_ids,
+                        duration_ms,
+                        ..
                     } => ClassifiedProgramInput {
                         accepted_result: None,
                         transition: ProgramInputTransition::AwaitPostHook {
                             action_id,
                             hook_binding_ids,
                             result,
+                            duration_ms,
                         },
                         warning: None,
                     },
@@ -1292,14 +1324,22 @@ impl ProgramExecution {
     ) -> Result<ProgramTransition, CoreError> {
         let now_unix_ms = determinism.time_unix_ms;
         let input = match input {
-            ProgramInput::ToolResult { action_id, result } => {
+            ProgramInput::ToolResult {
+                action_id,
+                result,
+                reported_duration_ms,
+            } => {
                 let result = self.settle_sleep_result(
                     &action_id,
                     result,
                     context.settings().max_elapsed_ms,
                     now_unix_ms,
                 );
-                ProgramInput::ToolResult { action_id, result }
+                ProgramInput::ToolResult {
+                    action_id,
+                    result,
+                    reported_duration_ms,
+                }
             }
             input => input,
         };
@@ -1342,12 +1382,13 @@ impl ProgramExecution {
                 action_id,
                 hook_binding_ids,
                 result,
+                duration_ms,
             } => {
                 let action = self.await_post_hook(
                     &action_id,
                     hook_binding_ids,
                     result,
-                    now_unix_ms,
+                    duration_ms,
                     context.turn_id(),
                 )?;
                 Ok(ProgramAdvance::Pending {
@@ -1460,19 +1501,7 @@ fn result_too_large(code: &str, message: String, limit_bytes: usize) -> ToolResu
 }
 
 pub(super) fn serialized_len(value: &impl serde::Serialize) -> usize {
-    struct ByteCounter(usize);
-    impl std::io::Write for ByteCounter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value).expect("program state serializes");
-    counter.0
+    json_len(value).expect("program state serializes")
 }
 
 /// A replay-stable identity for one TypeScript evaluation.
@@ -1665,11 +1694,13 @@ Do not repeat done calls; continue with the rest."
                 action_id,
                 call_id,
                 result,
+                duration_ms: None,
             },
             result @ ToolResult::Failure { .. } => HarnessCommand::ToolFailed {
                 action_id,
                 call_id,
                 result,
+                duration_ms: None,
             },
         };
         advance(state, command).unwrap()
@@ -1775,14 +1806,15 @@ Do not repeat done calls; continue with the rest."
             ),
         );
         let action_id = awaiting_action_id(&first.state);
+        let mut state = first.state;
+        // A short deadline, so the spinning program does not hold the
+        // process's isolate for 2 s while other tests wait for it.
+        edit_config(&mut state, |config| {
+            config.settings.tools.programmatic.max_round_ms = Some(300);
+        });
 
         // Do
-        let step = advance_tool(
-            first.state,
-            action_id.clone(),
-            json!({"content": "hello"}),
-            None,
-        );
+        let step = advance_tool(state, action_id.clone(), json!({"content": "hello"}), None);
 
         // Assert
         assert!(matches!(step.effect, Some(Action::Completion { .. })));
@@ -1799,6 +1831,72 @@ Do not repeat done calls; continue with the rest."
             step.accepted_tool_result.map(|accepted| accepted.action_id),
             Some(action_id)
         );
+    }
+
+    /// *Prepare*: A session whose round deadline is 300 ms, and a completion
+    /// with two sibling `run_typescript` calls: the first spins forever, the
+    /// second reads a file.
+    /// *Do*: Apply the completion.
+    /// *Assert*: Both calls end with the 0.3 s execution-limit error and the
+    /// second never runs: the spinning sibling used the deadline they share,
+    /// so no file read starts. With a deadline for each call, the second would
+    /// start its read and the one apply would run for twice the limit.
+    #[test]
+    fn sibling_programs_in_one_apply_share_one_round_deadline() {
+        // Prepare
+        let mut state = started();
+        edit_config(&mut state, |config| {
+            config.settings.tools.programmatic.max_round_ms = Some(300);
+        });
+        let message = assistant_tools(vec![
+            (
+                "spinning",
+                "run_typescript",
+                json!({"code": "async function main() { while (true) {} }"}),
+            ),
+            (
+                "reading",
+                "run_typescript",
+                json!({
+                    "code": "async function main() { return tools.file_system.read_file({ path: 'a.txt' }); }"
+                }),
+            ),
+        ]);
+
+        // Do
+        let step = advance_llm(state, message);
+
+        // Assert
+        assert!(
+            step.effects
+                .iter()
+                .all(|effect| !matches!(effect, Action::RuntimeBuiltinTool { .. })),
+            "{:?}",
+            step.effects
+        );
+        assert!(matches!(step.effect, Some(Action::Completion { .. })));
+        let results = step
+            .state
+            .context
+            .messages()
+            .iter()
+            .filter_map(|stored| match &stored.message {
+                Message::Tool { tool_call_id, .. } => {
+                    Some((tool_call_id.clone(), message_text(stored)))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["spinning", "reading"]
+        );
+        for (id, text) in &results {
+            assert!(text.contains("its 0.3 s execution limit"), "{id}: {text}");
+        }
     }
 
     #[test]
@@ -1971,6 +2069,7 @@ Do not repeat done calls; continue with the rest."
                 action_id,
                 call_id,
                 result: result.clone(),
+                duration_ms: None,
             },
         )
         .unwrap();

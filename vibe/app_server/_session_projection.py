@@ -36,7 +36,11 @@ from vibe.app_server._local_projects import LocalProject
 from vibe.app_server._loop_prompt import project_loop_preview, project_loop_queue
 from vibe.app_server._mcp_apps import SessionMcpApps, recorded_mcp_apps
 from vibe.app_server._model import ProtocolModel, validate_backend_wire
-from vibe.app_server._plugin_mention import plugin_hint_indices, public_user_preview
+from vibe.app_server._plugin_mention import (
+    is_plugin_hint_context_entry,
+    plugin_hint_indices,
+    public_user_preview,
+)
 from vibe.app_server._plugin_owners import SessionPluginOwners, recorded_owners
 from vibe.app_server._projector import EventProjector, ProjectedUpdate
 from vibe.app_server._session_backend_port import (
@@ -66,13 +70,14 @@ from vibe.app_server._tool_approvals import (
     recorded_approvals,
 )
 from vibe.app_server._unified_history_projection import (
-    project_history_entry,
+    project_callback_entry,
     project_raw_history_entry,
 )
 from vibe.app_server._unified_scheduled_loops import ScheduledPrompt
 from vibe.app_server._utils import _REFUSED_CREDENTIAL_STATUSES, optional_time_ms
 from vibe.app_server.events import (
     ArtifactCreated,
+    ArtifactDismissed,
     ArtifactUpdated,
     HistoryEntryAdded,
     HistoryEntryUpdated,
@@ -83,6 +88,7 @@ from vibe.app_server.events import (
     TurnQueueUpdated,
     TurnRetrying,
     TurnStarted,
+    TurnSteered,
 )
 from vibe.app_server.models import (
     AgentSummary,
@@ -123,6 +129,7 @@ from vibe.app_server.protocol import (
     SESSION_LIST_CURSOR_INVALID,
     SESSION_LIST_CURSOR_MISMATCH,
     ArtifactCreatedParams,
+    ArtifactDismissedParams,
     ArtifactUpdatedParams,
     HistoryEntryAddedParams,
     HistoryEntryUpdatedParams,
@@ -146,6 +153,7 @@ from vibe.app_server.protocol import (
     TurnQueueUpdatedParams,
     TurnRetryingParams,
     TurnStartedParams,
+    TurnSteeredParams,
     TurnUserInputEntry,
 )
 from vibe.core.types import SessionMetadata, SessionProject
@@ -399,7 +407,11 @@ class HistoryProjections:
         self._display_roots: tuple[Path, ...] = ()
 
     def project(
-        self, window: Sequence[Mapping[str, Any]], display_roots: tuple[Path, ...]
+        self,
+        window: Sequence[Mapping[str, Any]],
+        display_roots: tuple[Path, ...],
+        *,
+        session_id: str,
     ) -> list[PublicHistoryEntry]:
         previous, self._by_id = self._by_id, {}
         # Displayed paths depend on the roots, so a moved workspace reprojects.
@@ -409,14 +421,20 @@ class HistoryProjections:
         for raw_entry in window:
             entry_id = raw_entry.get("id")
             if not isinstance(entry_id, str):
-                history.extend(project_raw_history_entry(raw_entry, display_roots))
+                history.extend(
+                    project_raw_history_entry(
+                        raw_entry, display_roots, session_id=session_id
+                    )
+                )
                 continue
             projected = previous.get(entry_id)
             if projected is None or projected.source is not raw_entry:
                 public_entries = (
                     projected.history
                     if projected is not None and projected.source == raw_entry
-                    else project_raw_history_entry(raw_entry, display_roots)
+                    else project_raw_history_entry(
+                        raw_entry, display_roots, session_id=session_id
+                    )
                 )
                 # The Harness rebuilds an entry once when it persists it, then
                 # repeats that object: keep the newer one to match it by identity.
@@ -438,6 +456,10 @@ class ProjectedHistory:
     has_older: bool
     apps_linked: bool = False
     """Whether ``entries`` already link their MCP app routes and plugin owners."""
+    older_cursor: str | None = None
+    """The cursor that reads the history before ``entries``, when the entries'
+    source has one: a Session that is open. A state read from a closed Session
+    names the first entry's ID instead, which that route reads as a cursor."""
 
 
 def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-only
@@ -475,11 +497,13 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
         # Already projected from Session API entries, one entry at a time.
         history = projected_history.entries
         has_older = projected_history.has_older
+        older_cursor = projected_history.older_cursor
         if projected_history.apps_linked:
             mcp_apps = None
             plugin_owners = None
             tool_approvals = None
     else:
+        older_cursor = None
         entries = snapshot.state.history.entries
         history_limit = getattr(snapshot, "history_limit", len(entries))
         window, _before, older = _window_and_older(entries, history_limit)
@@ -488,10 +512,14 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             [
                 entry
                 for raw_entry in window
-                for entry in project_raw_history_entry(raw_entry, display_roots)
+                for entry in project_raw_history_entry(
+                    raw_entry, display_roots, session_id=snapshot.state.session.id
+                )
             ]
             if projections is None
-            else projections.project(window, display_roots)
+            else projections.project(
+                window, display_roots, session_id=snapshot.state.session.id
+            )
         )
     history = with_app_server_entries(
         history,
@@ -517,7 +545,9 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             started_by_session_id=started_by_session_id,
             read_only_reason=read_only_reason,
         ),
-        history_before_cursor=history[0].id if history and has_older else None,
+        history_before_cursor=(
+            (older_cursor or history[0].id) if history and has_older else None
+        ),
         turns=(
             [public_turn(snapshot.state.latest_turn)]
             if snapshot.state.latest_turn is not None
@@ -562,6 +592,7 @@ def with_app_server_entries(
     plugin_owners: SessionPluginOwners | None,
     host_effects: Sequence[HostRow] = (),
     tool_approvals: Mapping[tuple[str, str], RecordedApproval] | None = None,
+    before_at: int | None = None,
 ) -> list[PublicHistoryEntry]:
     """A window of the Runtime's history with what the app server adds to it.
 
@@ -574,7 +605,10 @@ def with_app_server_entries(
     # Host effects first: a goal notice that heads a turn's output goes before
     # the worktree row there, as the local runtime records them.
     history = with_goal_notices(
-        history, [*host_effects, *goal_notices], complete=not has_older
+        history,
+        [*host_effects, *goal_notices],
+        complete=not has_older,
+        before_at=before_at,
     )
     if mcp_apps is not None:
         history = mcp_apps.apply(history)
@@ -685,13 +719,11 @@ def display_roots_for(
 def _public_active_callbacks(
     raw_callbacks: Sequence[object], display_roots: Sequence[Path]
 ) -> list[PublicCallbackEntry]:
-    callbacks: list[PublicCallbackEntry] = []
-    for raw_callback in raw_callbacks:
-        callback = project_history_entry(raw_callback, display_roots)
-        if not isinstance(callback, PublicCallbackEntry):
-            raise_unsupported("an active Harness callback with a non-callback entry")
-        callbacks.append(callback)
-    return callbacks
+    return [
+        callback
+        for raw_callback in raw_callbacks
+        if (callback := project_callback_entry(raw_callback, display_roots)) is not None
+    ]
 
 
 def harness_event_watermark(event: dict[str, Any]) -> int:
@@ -728,6 +760,19 @@ def _vibe_token_usage(usage: HarnessTokenUsage | None) -> VibeTokenUsage | None:
     return validate_backend_wire(
         VibeTokenUsage, usage.model_dump(mode="json", by_alias=True)
     )
+
+
+def _preview_of(session: HarnessPublicSession, metadata: SessionMetadata | None) -> str:
+    """The first prompt the app server recorded for a target Session, as a local
+    Session's preview is; else the runtime's preview, which is its last reply.
+    """
+    if (
+        metadata is not None
+        and metadata.runtime == "target"
+        and metadata.first_prompt_preview
+    ):
+        return metadata.first_prompt_preview
+    return session.preview
 
 
 def public_preview(preview: str) -> str:
@@ -773,7 +818,7 @@ def public_session(
         parent_session_id=session.parent_session_id,
         started_by_session_id=started_by_session_id,
         title=session.title,
-        preview=public_preview(session.preview),
+        preview=public_preview(_preview_of(session, metadata)),
         status=public_session_status(session.status),
         created_at=session.created_at,
         updated_at=session.updated_at,
@@ -1330,6 +1375,7 @@ def public_turn_queue(queue: object) -> PublicTurnQueue:
                             _project_queued_entry(entry)
                             for entry in item.entries
                             if not is_invoked_skill_context_entry(entry)
+                            and not is_plugin_hint_context_entry(entry)
                         ]
                     }
                 )
@@ -1579,6 +1625,17 @@ def event_envelope(event: object, event_id: int) -> SessionBackendEvent:
             emitted_at=emitted_at,
             turn=event.turn,
         )
+    elif isinstance(event, TurnSteered):
+        method = "turn/steered"
+        session_id = event.session_id
+        params = TurnSteeredParams(
+            event_id=event_id,
+            session_id=session_id,
+            emitted_at=emitted_at,
+            turn_id=event.turn_id,
+            message_entry_id=event.message_entry_id,
+            delivery_id=event.delivery_id,
+        )
     elif isinstance(event, StatsUpdated):
         method = "session/statsUpdated"
         session_id = event.params.session_id
@@ -1588,6 +1645,15 @@ def event_envelope(event: object, event_id: int) -> SessionBackendEvent:
         method = "artifacts/created" if created else "artifacts/updated"
         session_id = event.artifact.session_id
         params = (ArtifactCreatedParams if created else ArtifactUpdatedParams)(
+            event_id=event_id,
+            session_id=session_id,
+            emitted_at=emitted_at,
+            artifact=event.artifact,
+        )
+    elif isinstance(event, ArtifactDismissed):
+        method = "artifacts/dismissed"
+        session_id = event.artifact.session_id
+        params = ArtifactDismissedParams(
             event_id=event_id,
             session_id=session_id,
             emitted_at=emitted_at,

@@ -17,6 +17,7 @@ from typing import NamedTuple
 
 import anyio
 
+from vibe.observability.logging import logger
 from vibe.utils.platform import PRIVATE_DIRECTORY_MODE, is_windows
 
 _GROUP_OTHER = 0o077
@@ -68,6 +69,15 @@ def _encodings_from_bom(raw: bytes) -> str | None:
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return "utf-16"
     return None
+
+
+def decode_bom_or_utf8(raw: bytes) -> str:
+    """Decode UTF-8 text, accepting a UTF-8, UTF-16 or UTF-32 byte-order mark.
+
+    Unlike `decode_safe`, nothing is guessed: other bytes raise
+    `UnicodeDecodeError`.
+    """
+    return raw.decode(_encodings_from_bom(raw) or "utf-8")
 
 
 def _encoding_from_best_match(raw: bytes) -> str | None:
@@ -158,6 +168,21 @@ def decode_safe(raw: bytes, *, raise_on_error: bool = False) -> ReadSafeResult:
     text, encoding = _decode(raw, raise_on_error=raise_on_error, preferred=None)
     text, newline = normalize_newlines(text)
     return ReadSafeResult(text, encoding, newline)
+
+
+def decode_file_start(raw: bytes, *, whole: bool) -> str:
+    r"""Decode the first bytes of a file, or all of them when ``whole``.
+
+    A whole file is decoded as :func:`decode_safe` decodes it. A start is not
+    guessed at: it could end inside a character, and a guess would then take
+    a UTF-8 file for another encoding. It is decoded in the encoding its
+    byte-order mark names, else UTF-8, with a replacement character for each
+    byte that does not decode, and ``\n`` line endings.
+    """
+    if whole:
+        return decode_safe(raw).text
+    text = raw.decode(_encodings_from_bom(raw) or "utf-8", errors="replace")
+    return normalize_newlines(text)[0]
 
 
 def decode_console_safe(raw: bytes, *, raise_on_error: bool = False) -> str:
@@ -408,8 +433,21 @@ async def atomic_replace(
         # The thread outlives the cancel: drop its temp file once it is done.
         write.add_done_callback(_discard_after(tmp))
         raise
-    # Renamed here, not in the thread, so a cancelled write never lands.
-    _commit_temp(tmp, target)
+    # Renamed once the write is done, so a write cancelled before then never
+    # lands; in a thread, since a rename on the event loop stalls every session.
+    # A cancel during the rename waits for it: the caller's write lock covers it.
+    commit = asyncio.ensure_future(asyncio.to_thread(_commit_temp, tmp, target))
+    try:
+        await asyncio.shield(commit)
+    except asyncio.CancelledError:
+        while not commit.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({commit})
+        if not commit.cancelled() and (error := commit.exception()) is not None:
+            logger.warning(
+                "A cancelled write failed to rename %s", target, exc_info=error
+            )
+        raise
 
 
 def _discard_after(tmp: Path) -> Callable[[asyncio.Future[None]], None]:

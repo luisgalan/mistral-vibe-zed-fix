@@ -328,6 +328,7 @@ fn apply_event_folds_device_flow_and_completion_rebinds_client_mechanism() {
             event: SignInEvent::OidcCompleted {
                 cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                 stored_api_key_removal: Some(StoredApiKeyRemoval::Removed),
+                shell_api_key_preserved: false,
             },
         },
     );
@@ -347,6 +348,35 @@ fn apply_event_folds_device_flow_and_completion_rebinds_client_mechanism() {
         event.properties.get("api_key_removal"),
         Some(&json!("removed"))
     );
+    assert!(!event.properties.contains_key("error_type"));
+    assert!(!event.properties.contains_key("error_reason"));
+}
+
+#[test]
+fn failed_poll_deserializes_error_classification_and_emits_on_outcome() {
+    use vibe_rs::setup::auth::oidc::{OidcPoll, OidcStatus};
+
+    let poll: OidcPoll = serde_json::from_value(json!({
+        "status": "failed",
+        "authorizationUrl": null,
+        "detail": "OIDC sign-in failed",
+        "errorType": "storage_error",
+        "errorReason": "storage_error",
+    }))
+    .unwrap();
+    assert_eq!(poll.status, OidcStatus::Failed);
+    assert_eq!(poll.error_type.as_deref(), Some("storage_error"));
+    assert_eq!(poll.error_reason.as_deref(), Some("storage_error"));
+
+    // Older servers that omit errorType/errorReason still deserialize cleanly.
+    let legacy_poll: OidcPoll = serde_json::from_value(json!({
+        "status": "failed",
+        "authorizationUrl": null,
+        "detail": "Sign-in failed.",
+    }))
+    .unwrap();
+    assert_eq!(legacy_poll.error_type, None);
+    assert_eq!(legacy_poll.error_reason, None);
 }
 
 #[test]
@@ -389,6 +419,7 @@ fn apply_event_reports_kept_api_key_on_account_mismatch_and_unverified() {
                 event: SignInEvent::OidcCompleted {
                     cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                     stored_api_key_removal: Some(removal),
+                    shell_api_key_preserved: false,
                 },
             },
         );
@@ -421,5 +452,267 @@ fn apply_event_reports_kept_api_key_on_account_mismatch_and_unverified() {
         let notice = app.overlays.notice.as_ref().expect("inline warning notice");
         assert_eq!(notice.text, "Switched to Mistral account sign-in (OIDC)");
         assert_eq!(notice.severity, Severity::Warning);
+    }
+}
+
+#[test]
+fn apply_event_reports_shell_api_key_preserved_as_information() {
+    let client = Arc::new(Client::stub());
+    for (removal, expected_wire, expected_substr, expected_severity) in [
+        (
+            None,
+            "skipped",
+            "Your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Information,
+        ),
+        (
+            Some(StoredApiKeyRemoval::Removed),
+            "removed",
+            "Removed your local stored API key; your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Information,
+        ),
+        (
+            Some(StoredApiKeyRemoval::Skipped),
+            "skipped",
+            "Your local API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Warning,
+        ),
+        (
+            Some(StoredApiKeyRemoval::AccountMismatch),
+            "account_mismatch",
+            "Your API key belongs to a different workspace or account and was kept; your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Warning,
+        ),
+        (
+            Some(StoredApiKeyRemoval::Unverified),
+            "unverified",
+            "Could not verify account ownership, so your API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools.",
+            Severity::Warning,
+        ),
+    ] {
+        let mut app = App::default();
+        let (tx, mut rx) = mpsc::channel(16);
+        app.telemetry_tx = Some(tx);
+        app.oidc_migration.open = true;
+        app.oidc_migration.generation = 3;
+        app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+
+        oidc_migration::apply_event(
+            &mut app,
+            &client,
+            Event {
+                generation: 3,
+                event: SignInEvent::OidcCompleted {
+                    cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
+                    stored_api_key_removal: removal,
+                    shell_api_key_preserved: true,
+                },
+            },
+        );
+        let event = rx.try_recv().expect("outcome telemetry emitted");
+        assert_eq!(event.name, telemetry::event::OIDC_MIGRATION_OUTCOME);
+        assert_eq!(event.properties.get("outcome"), Some(&json!("completed")));
+        assert_eq!(
+            event.properties.get("api_key_removal"),
+            Some(&json!(expected_wire))
+        );
+        let last_id = app
+            .view
+            .transcript
+            .entry_count()
+            .checked_sub(1)
+            .and_then(|i| app.view.transcript.entry(i))
+            .expect("status entry")
+            .id
+            .to_owned();
+        let text = app
+            .view
+            .transcript
+            .entry_raw(&last_id)
+            .expect("raw entry")
+            .to_string();
+        assert!(
+            text.contains(expected_substr),
+            "expected {expected_substr:?} in {text}"
+        );
+        let notice = app.overlays.notice.as_ref().expect("inline notice");
+        assert_eq!(notice.severity, expected_severity);
+    }
+}
+
+#[test]
+fn account_is_payg_and_prompt_copy_distinguishes_chat_vs_payg() {
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::Terminal;
+
+    assert!(oidc_migration::account_is_payg(
+        &json!({"plan": {"kind": "api", "name": "PAYG"}})
+    ));
+    assert!(!oidc_migration::account_is_payg(
+        &json!({"plan": {"kind": "chat", "name": "INDIVIDUAL"}})
+    ));
+    assert!(!oidc_migration::account_is_payg(&json!({})));
+
+    let render_prompt = |is_payg: bool| -> String {
+        let mut app = App::default();
+        app.oidc_migration.open = true;
+        app.oidc_migration.is_payg_plan = is_payg;
+        app.oidc_migration.phase = Phase::Prompt;
+        let (w, h) = (100u16, 12u16);
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| vibe_rs::ui::oidc_migration::draw(&mut app, f, Rect::new(0, 0, w, h)))
+            .unwrap();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let chat_text = render_prompt(false);
+    assert!(
+        chat_text.contains("Personal Vibe API keys are being deprecated."),
+        "{chat_text}"
+    );
+
+    let payg_text = render_prompt(true);
+    assert!(
+        !payg_text.contains("deprecated"),
+        "PAYG prompt must not mention deprecation:\n{payg_text}"
+    );
+    assert!(
+        payg_text.contains("Sign in with your Mistral account so we can deliver remote control"),
+        "{payg_text}"
+    );
+}
+
+#[test]
+fn migration_select_tenant_phase_transitions_filters_pastes_and_surfaces_errors() {
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::Terminal;
+    use vibe_rs::setup::auth::oidc::{OidcTenantOption, OidcTenantRef};
+
+    let client = Arc::new(Client::stub());
+    let mut app = App::default();
+    app.oidc_migration.open = true;
+    app.oidc_migration.generation = 7;
+    app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+
+    let tenants = vec![
+        OidcTenantOption {
+            organization_id: "org-1".into(),
+            organization_name: "Acme".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "Default".into(),
+        },
+        OidcTenantOption {
+            organization_id: "org-2".into(),
+            organization_name: "Beta".into(),
+            workspace_id: "ws-2a".into(),
+            workspace_name: "Prod".into(),
+        },
+        OidcTenantOption {
+            organization_id: "org-2".into(),
+            organization_name: "Beta".into(),
+            workspace_id: "ws-2b".into(),
+            workspace_name: "Staging".into(),
+        },
+    ];
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 7,
+            event: SignInEvent::OidcTenantSelectionRequired {
+                attempt_id: "attempt-7".into(),
+                tenants,
+                current: Some(OidcTenantRef {
+                    organization_id: Some("org-1".into()),
+                    workspace_id: Some("ws-1".into()),
+                }),
+                // Suggested org wins over current so multi-workspace paid org is pre-highlighted!
+                suggested: Some(OidcTenantRef {
+                    organization_id: Some("org-2".into()),
+                    workspace_id: None,
+                }),
+            },
+        },
+    );
+    assert!(matches!(app.oidc_migration.phase, Phase::SelectTenant(_)));
+    assert_eq!(app.oidc_migration.active_list().selected(), 1);
+
+    let (w, h) = (100u16, 16u16);
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|f| vibe_rs::ui::oidc_migration::draw(&mut app, f, Rect::new(0, 0, w, h)))
+        .unwrap();
+    let frame: String = (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(frame.contains("Choose organization & workspace"), "{frame}");
+    assert!(frame.contains("Organizations"), "{frame}");
+    assert!(frame.contains("Workspaces"), "{frame}");
+    assert!(frame.contains('│'), "{frame}");
+    assert!(frame.contains("Acme"), "{frame}");
+    assert!(frame.contains("Beta (2)"), "{frame}");
+    assert!(frame.contains("Staging"), "{frame}");
+    assert!(frame.contains("Prod"), "{frame}");
+    assert!(frame.contains("↑↓ navigate"), "{frame}");
+    assert!(frame.contains("→/Enter workspaces"), "{frame}");
+    assert!(frame.contains("Esc skip"), "{frame}");
+
+    // Wheel scrolling wraps selection during Phase::SelectTenant.
+    oidc_migration::wheel(&mut app, true);
+    assert_eq!(app.oidc_migration.active_list().selected(), 0);
+    oidc_migration::wheel(&mut app, false);
+    assert_eq!(app.oidc_migration.active_list().selected(), 1);
+
+    // Paste into filter works during Phase::SelectTenant and strips control chars.
+    assert!(oidc_migration::paste(&mut app, "a\tc\n"));
+    assert_eq!(app.oidc_migration.active_list().selected(), 0);
+    if let Phase::SelectTenant(view) = &app.oidc_migration.phase {
+        assert_eq!(view.picker.org_filter, "ac");
+        assert_eq!(view.picker.org_rows().len(), 1);
+    } else {
+        panic!("expected Phase::SelectTenant");
+    }
+    oidc_migration::handle_key(&mut app, &client, key(KeyCode::Esc));
+    if let Phase::SelectTenant(view) = &app.oidc_migration.phase {
+        assert!(view.picker.org_filter.is_empty());
+    } else {
+        panic!("expected Phase::SelectTenant");
+    }
+
+    // RPC error surfaces inline on Phase::SelectTenant instead of faking completion.
+    if let Phase::SelectTenant(view) = &mut app.oidc_migration.phase {
+        view.submitting = true;
+    }
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 7,
+            event: SignInEvent::OidcTenantSelectionFailed {
+                message: "network error".into(),
+            },
+        },
+    );
+    assert!(app.oidc_migration.open);
+    if let Phase::SelectTenant(view) = &app.oidc_migration.phase {
+        assert!(!view.submitting);
+        assert_eq!(view.picker.error.as_deref(), Some("network error"));
+    } else {
+        panic!("expected Phase::SelectTenant");
     }
 }

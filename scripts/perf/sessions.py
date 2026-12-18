@@ -1,6 +1,6 @@
 """Sessions benchmark: how one app-server process behaves with many sessions.
 
-    uv run python -m scripts.perf sessions run <variant> [--scenarios idle,busy,isolation,churn] ...
+    uv run python -m scripts.perf sessions run <variant> [--scenarios idle,busy,paced,...] ...
 
 It answers the questions the shared app server raises: how many sessions one process holds, how
 many of them can work at once, whether a busy session slows the others down, and whether the
@@ -10,7 +10,13 @@ number of processes stays bounded. Each scenario runs in a scratch ``VIBE_HOME``
 - ``idle``: open 1, 10, 30, ... sessions (``--idle-counts``); at each step, measure idle CPU and
   memory, then time ``--probe-turns`` turns of the newest session among the idle ones.
 - ``busy``: open ``--sessions`` sessions (each with ``--history`` untimed turns first), then for
-  each K in ``--busy-counts`` run ``--rounds`` rounds of K sessions turning at once.
+  each K in ``--busy-counts`` run ``--rounds`` rounds of K sessions turning at once. Every round
+  starts its K turns in the same instant, right after the last round ended: a stress test.
+- ``paced``: the same sessions and K, working the way people and agents do. Each of the K
+  sessions starts at a random moment, waits a random pause (``--pause``, 2 to 10 s) between its
+  turns, and every turn is agent-like: the model thinks 1 s before each answer (the ``agent``
+  stream), calls a shell (``sleep 0.5``, and the MCP servers with ``--mcp-servers``), then
+  answers. It reports how many sessions were in a turn when each turn started.
 - ``isolation``: a probe session runs ``--probe-turns`` turns alone, then a fresh probe each
   step while 1, 5, ... peers (``--peer-counts``, each with ``--history`` untimed turns first)
   stream ``--peer-stream`` answers without pause. The ratios of the probe's p50 and p95
@@ -28,12 +34,15 @@ covers both.
 All latencies use ``time.perf_counter()``: the fake model runs in this process, so it is one
 clock for the driver and the model.
 
-Sessions reach the server through a transport (``--transport``). Today the only one is
-``stdio-multiplex``: one ``vibe-app-server --multiplex`` process, one channel per session, the
-way Vibe Desktop connects and the shared CLI app server will hold one ``AppServer`` per
-connection. The shared app server's own transport plugs in as another entry of
-``TRANSPORTS``. ``--processes P`` spreads the sessions over P processes, to compare one process
-with Desktop's pool; CPU is then reported per process too.
+Sessions reach the server through a transport (``--transport``):
+
+- ``stdio-multiplex`` (the default): one ``vibe-app-server --multiplex`` process, one channel
+  per session, the way Vibe Desktop connects. ``--processes P`` spreads the sessions over P
+  processes, to compare one process with Desktop's pool; CPU is then reported per process too.
+- ``shared-socket``: the shared app server (``--shared``), started as the CLI starts it, with
+  one connection to its socket per session, the way each ``vibe`` CLI connects
+  (``socket_client``). It sends the bench's environment in ``initialize``, as the CLI does,
+  so its sessions run on the local runtime. One process only, on a source checkout only.
 """
 
 from __future__ import annotations
@@ -49,6 +58,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import statistics
 import subprocess
@@ -72,8 +82,9 @@ from scripts.perf.sessions_model import (
     ToolRound,
     marker,
 )
+from scripts.perf.socket_client import TEST_CLI_ENV, SocketAppServer, this_program
 
-SCENARIOS = ("idle", "busy", "isolation", "churn")
+SCENARIOS = ("idle", "busy", "paced", "isolation", "churn")
 STREAMS = tuple(PROFILES)
 RPC_TIMEOUT_S = 180.0
 TURN_TIMEOUT_S = 300.0
@@ -98,6 +109,8 @@ OPEN_FILES_FALLBACK = 10240  # macOS refuses more than kern.maxfilesperproc
 STAMP_RE = re.compile(r"BENCHTS\{([0-9.]+)\|([^}]+)\}")
 SHELLS = frozenset({"sleep", "bash", "sh", "zsh", "dash"})
 RATIO_METRICS = ("first_model_request_ms", "first_event_ms", "turn_ms")
+PACED_STREAM = "agent"
+PACED_SEED = 6482
 
 
 # ---- transport
@@ -157,7 +170,64 @@ async def stdio_multiplex(
     return server
 
 
-TRANSPORTS: dict[str, Connector] = {"stdio-multiplex": stdio_multiplex}
+async def shared_socket(
+    launcher: Launcher, home: Path, cwd: Path, stderr_path: Path
+) -> Connection:
+    """One shared app server (``--shared``), started as the CLI starts it; every session gets a
+    connection of its own to its socket, as every ``vibe`` CLI does.
+    """
+    if launcher.variant.runtime == "target":
+        raise ValueError(
+            "the shared app server keeps the sessions of a client that sends its environment, "
+            "as the CLI does, on the local runtime: pick a local runtime"
+        )
+    env = launcher.env(
+        home, extra={"HOME": str(home.parent), TEST_CLI_ENV: str(this_program())}
+    )
+    build = await asyncio.to_thread(launcher.build_id, env)
+    if "+dev." not in build:
+        raise ValueError(
+            f"the shared transport needs a source checkout's build, got {build!r}: a release "
+            f"takes connects from its own vibe-rs only and ignores {TEST_CLI_ENV}"
+        )
+    # Short and under /tmp: a socket path must fit in 104 bytes on macOS.
+    run_dir = Path(tempfile.mkdtemp(prefix="vsb-", dir="/tmp"))
+    # The CLI sends its environment minus the server's private variables; sessions read the
+    # fake provider's key from it, never from the keyring.
+    session_env = {k: v for k, v in env.items() if not k.startswith(PRIVATE_PREFIXES)}
+    server = SocketAppServer(
+        tag=launcher.variant.label,
+        command=launcher.command([
+            "--shared",
+            "--build",
+            build,
+            "--run-dir",
+            str(run_dir),
+        ]),
+        env=env,
+        cwd=cwd,
+        stderr_path=stderr_path,
+        initialize_params={"environment": {"vars": session_env, "cwd": str(cwd)}},
+        build=build,
+        run_dir=run_dir,
+    )
+    try:
+        await server.start()
+        await server.initialize(CATALOGUE_CHANNEL, timeout=RPC_TIMEOUT_S)
+    except BaseException:
+        # The server leads its own session: nothing else would ever stop it.
+        await server.stop()
+        raise
+    return server
+
+
+TRANSPORTS: dict[str, Connector] = {
+    "stdio-multiplex": stdio_multiplex,
+    "shared-socket": shared_socket,
+}
+SINGLE_PROCESS_TRANSPORTS = frozenset({"shared-socket"})
+"""One server per Vibe home and build: a second one would lose the election and exit."""
+PRIVATE_PREFIXES = ("VIBE_APP_SERVER_", "VIBE_SHARED_")
 
 
 # ---- spec and records
@@ -180,6 +250,8 @@ class SessionsSpec:
     mcp_servers: int = 0
     processes: int = 1
     transport: str = "stdio-multiplex"
+    pause_s: tuple[float, float] = (2.0, 10.0)
+    """Shortest and longest pause between two turns of a session in ``paced``."""
 
     def __post_init__(self) -> None:
         if not self.scenarios:
@@ -193,12 +265,18 @@ class SessionsSpec:
             raise ValueError(f"streams are {STREAMS}")
         if self.transport not in TRANSPORTS:
             raise ValueError(f"transports are {sorted(TRANSPORTS)}")
+        if self.transport in SINGLE_PROCESS_TRANSPORTS and self.processes != 1:
+            raise ValueError(
+                f"--transport {self.transport} runs one server process: --processes must be 1"
+            )
         if min(self.processes, self.rounds, self.sessions, self.probe_turns) < 1:
             raise ValueError(
                 "--processes, --rounds, --sessions and --probe-turns must be at least 1"
             )
         if self.churn < 0 or self.history < 0 or self.mcp_servers < 0:
             raise ValueError("--churn, --history and --mcp-servers cannot be negative")
+        if not 0 <= self.pause_s[0] <= self.pause_s[1]:
+            raise ValueError("--pause must be MIN,MAX with 0 <= MIN <= MAX")
         if any(not 1 <= k <= self.sessions for k in self.busy_counts):
             raise ValueError("every --busy-counts value must be from 1 to --sessions")
         if any(n < 1 for n in self.idle_counts) or list(self.idle_counts) != sorted(
@@ -439,6 +517,8 @@ class SessionsRun:
         self.model = SessionsFakeModel(
             tuple(f"fake_mcp_{i}" for i in range(1, spec.mcp_servers + 1))
         )
+        self.warm_up_tools = spec.tools or name == "paced"
+        """Whether warm-up turns use tools, as the measured turns do (``paced`` always does)."""
         self.conns: list[Connection] = []
         self.sessions: list[Session] = []
         self.opened = 0
@@ -541,7 +621,7 @@ class SessionsRun:
                 conn, channel, str(result["state"]["session"]["id"]), f"s{index:03d}"
             )
             _require_completed(
-                [await self.turn(session, "fast", tools=self.spec.tools)], "warm-up"
+                [await self.turn(session, "fast", tools=self.warm_up_tools)], "warm-up"
             )
             return session
 
@@ -859,6 +939,82 @@ async def scenario_busy(run: SessionsRun) -> dict[str, Any]:
     return {"history_turns": spec.history, "history_build_s": history_s, "steps": steps}
 
 
+def paced_plan(
+    sessions: int, turns: int, pause_s: tuple[float, float], seed: str
+) -> list[list[float]]:
+    """For each session, the wait before each of its ``turns`` turns, in seconds.
+
+    The first wait spreads the sessions' starts over one longest pause; the next ones are the
+    pauses between turns. The same seed gives the same plan, so runs compare.
+    """
+    rng = random.Random(seed)
+    low, high = pause_s
+    return [
+        [rng.uniform(0, high), *(rng.uniform(low, high) for _ in range(turns - 1))]
+        for _ in range(sessions)
+    ]
+
+
+def working_at_once(records: Sequence[TurnRecord]) -> list[int]:
+    """For each turn, how many turns were running when it was sent, itself included."""
+    return [
+        1
+        + sum(
+            1
+            for other in records
+            if other is not record
+            and other.t_send <= record.t_send
+            and (other.t_done is None or other.t_done > record.t_send)
+        )
+        for record in records
+    ]
+
+
+async def scenario_paced(run: SessionsRun) -> dict[str, Any]:
+    spec, steps = run.spec, []
+    await run.open_sessions(spec.sessions)
+    t0 = time.monotonic()
+    await run.build_history(run.sessions, spec.history)
+    history_s = round(time.monotonic() - t0, 1)
+    for busy in spec.busy_counts:
+        workers = run.sessions[:busy]
+        idle = run.sessions[busy] if busy < len(run.sessions) else None
+        count = max(spec.rounds, math.ceil(N_MIN / busy))
+        plan = paced_plan(busy, count, spec.pause_s, f"{PACED_SEED}:{busy}")
+
+        async def session_turns(
+            session: Session, waits: Sequence[float]
+        ) -> list[TurnRecord]:
+            records: list[TurnRecord] = []
+            for wait in waits:
+                await asyncio.sleep(wait)
+                records.append(await run.turn(session, PACED_STREAM, tools=True))
+            return records
+
+        async def work(
+            workers: Sequence[Session] = workers, plan: list[list[float]] = plan
+        ) -> list[TurnRecord]:
+            per_session = await asyncio.gather(
+                *(session_turns(s, w) for s, w in zip(workers, plan, strict=True))
+            )
+            return [record for records in per_session for record in records]
+
+        records, measured = await run.measured(work(), control=idle if idle else True)
+        steps.append({
+            "open_sessions": len(run.sessions),
+            "busy": busy,
+            "turns_per_session": count,
+            "working_at_once": summary(working_at_once(records)),
+            **measured,
+        })
+    return {
+        "history_turns": spec.history,
+        "history_build_s": history_s,
+        "pause_s": list(spec.pause_s),
+        "steps": steps,
+    }
+
+
 async def _stop_peers(peers: Sequence[asyncio.Task[None]], *, drain_s: float) -> int:
     """Let in-flight peer turns finish for up to ``drain_s``, then cancel; return how many."""
     pending: set[asyncio.Task[None]] = set()
@@ -994,6 +1150,7 @@ def _invalid_reasons(stats: PeerStats, count: int, leftover_before: int) -> list
 RUNNERS: dict[str, Callable[[SessionsRun], Awaitable[dict[str, Any]]]] = {
     "idle": scenario_idle,
     "busy": scenario_busy,
+    "paced": scenario_paced,
     "isolation": scenario_isolation,
     "churn": scenario_churn,
 }
@@ -1197,8 +1354,8 @@ def _render_idle(result: dict[str, Any]) -> list[str]:
 def _render_busy(result: dict[str, Any]) -> list[str]:
     lines = [
         "",
-        f"## Sessions working at once (history {result['history_turns']} turns, "
-        f"built in {result['history_build_s']} s)",
+        f"## Sessions working at once, every round starting together: a stress test "
+        f"(history {result['history_turns']} turns, built in {result['history_build_s']} s)",
         "",
         "| open | busy " + TURN_HEAD,
         "| --- | --- " + TURN_SEP,
@@ -1207,6 +1364,27 @@ def _render_busy(result: dict[str, Any]) -> list[str]:
         f"| {step['open_sessions']} | {step['busy']} " + _turn_cells(step)
         for step in result["steps"]
     ]
+    return lines
+
+
+def _render_paced(result: dict[str, Any]) -> list[str]:
+    low, high = result["pause_s"]
+    lines = [
+        "",
+        f"## Sessions working at their own pace (history {result['history_turns']} turns, "
+        f"pauses {low:g}-{high:g} s between turns, agent turns with a shell call)",
+        "",
+        "| open | sessions | working at once when a turn starts (p50 / max) "
+        + TURN_HEAD,
+        "| --- | --- | --- " + TURN_SEP,
+    ]
+    for step in result["steps"]:
+        at_once = step.get("working_at_once") or {}
+        lines.append(
+            f"| {step['open_sessions']} | {step['busy']} "
+            f"| {_num(at_once.get('p50'))} / {_num(at_once.get('max'))} "
+            + _turn_cells(step)
+        )
     return lines
 
 
@@ -1264,6 +1442,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines += _render_idle(scenarios["idle"])
     if "busy" in scenarios:
         lines += _render_busy(scenarios["busy"])
+    if "paced" in scenarios:
+        lines += _render_paced(scenarios["paced"])
     if "isolation" in scenarios:
         lines += _render_isolation(scenarios["isolation"], spec["peer_stream"])
     if "churn" in scenarios:

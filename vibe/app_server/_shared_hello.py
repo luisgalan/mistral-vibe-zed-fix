@@ -42,10 +42,18 @@ HELLO_VERSION: Final = 1
 HELLO_TIMEOUT_S: Final = 5.0
 # How long an answered connection that is not served may take to hang up.
 _HANG_UP_S: Final = 1.0
+# The steps of a hello before its ``connect`` is answered, each bounded by the
+# hello timeout: the access check before the hello, a check thread's wait
+# included; the hello read; the check of its intent.
+_TIMED_HELLO_STEPS: Final = 3
 
 type HelloIntent = Literal["connect", "status", "stop"]
 # ``bad_hello``: a first line that is not a hello v1 of a known intent.
-type HelloError = Literal["build_mismatch", "not_allowed", "busy", "bad_hello"]
+# ``overloaded``: more peers wait for their access checks than the server
+# checks in time; says nothing about who the peer is.
+type HelloError = Literal[
+    "build_mismatch", "not_allowed", "busy", "bad_hello", "overloaded"
+]
 # A peer of another user gets no answer at all: the listener closes the
 # connection before any hello.
 type NotAllowedReason = Literal["started_by_a_session", "not_vibe_cli"]
@@ -103,9 +111,11 @@ class PeerChecks(Protocol):
     comes first, in the listener: another user gets no answer at all.
 
     Each check may read the OS (process tree, executable): it is awaited, so
-    a slow one runs off the event loop (``asyncio.to_thread``) and never holds
-    up the sessions the server runs. A check that raises, or does not end
-    within the hello timeout, refuses the peer with its own reason.
+    a slow one runs off the event loop and never holds up the sessions the
+    server runs. A check that raises, or does not end within the hello
+    timeout, refuses the peer with its own reason. One that raises
+    :class:`ChecksOverloaded`, because too many peers wait to be checked,
+    refuses it as ``overloaded``.
     """
 
     async def before_hello(self, peer: HelloPeer) -> NotAllowedReason | None:
@@ -142,6 +152,13 @@ class NoPeerChecks:
 NO_PEER_CHECKS: Final = NoPeerChecks()
 
 
+class ChecksOverloaded(Exception):
+    """A check could not start in time: more peers wait to be checked than
+    the server checks at once. The peer is refused as ``overloaded``, not with
+    a reason about who it is.
+    """
+
+
 class BadHello(Exception):
     """A first line that is not a hello v1 of a known intent."""
 
@@ -175,6 +192,16 @@ def _refusal(error: HelloError, **fields: Any) -> dict[str, Any]:
     return _answer(ok=False, error=error, **fields)
 
 
+# Why a check refused its peer: a reason about who it is, or ``overloaded``.
+type _Refused = NotAllowedReason | Literal["overloaded"]
+
+
+def _refused_peer(refused: _Refused) -> dict[str, Any]:
+    if refused == "overloaded":
+        return _refusal("overloaded")
+    return _refusal("not_allowed", reason=refused)
+
+
 class HelloGreeter:
     """Answers the hello of each connection the listener accepted from the
     server's user.
@@ -206,6 +233,11 @@ class HelloGreeter:
         self._pid = os.getpid()
         self._started_at_ms = now_ms()
 
+    @property
+    def longest_s(self) -> float:
+        """The longest a hello may take until its ``connect`` is answered."""
+        return _TIMED_HELLO_STEPS * self._timeout_s
+
     async def greet(
         self,
         reader: asyncio.StreamReader,
@@ -224,7 +256,7 @@ class HelloGreeter:
                 peer.pid,
                 refused,
             )
-            await _answer_last(reader, writer, _refusal("not_allowed", reason=refused))
+            await _answer_last(reader, writer, _refused_peer(refused))
             return None
         request = await self._read_hello(reader, writer, peer)
         if request is None:
@@ -247,7 +279,7 @@ class HelloGreeter:
                 peer.pid,
                 refused,
             )
-            await _answer_last(reader, writer, _refusal("not_allowed", reason=refused))
+            await _answer_last(reader, writer, _refused_peer(refused))
             return None
         match intent:
             case "connect":
@@ -263,13 +295,19 @@ class HelloGreeter:
         peer: HelloPeer,
         check: Callable[[], Awaitable[NotAllowedReason | None]],
         failed: NotAllowedReason,
-    ) -> NotAllowedReason | None:
-        """``check``'s answer; ``failed`` when it raises or does not end
-        within the hello timeout.
+    ) -> _Refused | None:
+        """``check``'s answer; ``overloaded`` when it could not start in time;
+        ``failed`` when it raises otherwise or does not end within the hello
+        timeout.
         """
         try:
             async with asyncio.timeout(self._timeout_s):
                 return await check()
+        except ChecksOverloaded as e:
+            logger.warning(
+                "Shared app server could not check pid %s in time: %s", peer.pid, e
+            )
+            return "overloaded"
         except Exception:
             logger.warning(
                 "Shared app server could not check pid %s: refused as %s",
@@ -437,6 +475,7 @@ __all__ = [
     "HELLO_VERSION",
     "NO_PEER_CHECKS",
     "BadHello",
+    "ChecksOverloaded",
     "HelloError",
     "HelloGreeter",
     "HelloIntent",

@@ -13,7 +13,7 @@ use crate::setup::auth::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKeyRe
 use crate::telemetry;
 use crate::transcript::local;
 
-use super::{cache, close, Event, Phase, SignInView};
+use super::{cache, close, tenant, Event, Phase, SignInView};
 
 const COMPLETED_NOTICE_SECS: u64 = 4;
 
@@ -34,7 +34,7 @@ pub(super) fn start_sign_in(app: &mut App, client: &Arc<Client>) {
 
 /// Cancel an in-flight sign-in, record a 7-day cooldown, and keep using the API key.
 pub(super) fn cancel_sign_in(app: &mut App) {
-    record_outcome(app, "cancelled", None);
+    record_outcome(app, "cancelled", None, None, None);
     cache::record_cooldown(crate::utils::now_unix());
     close(app);
     let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
@@ -54,17 +54,38 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
     if let SignInEvent::OidcCompleted {
         cli_auth_mechanism,
         stored_api_key_removal,
+        shell_api_key_preserved,
     } = event.event
     {
         app.oidc_migration.generation = app.oidc_migration.generation.wrapping_add(1);
+        let rolled_back = matches!(
+            stored_api_key_removal,
+            Some(StoredApiKeyRemoval::AccountMismatch)
+        ) && cli_auth_mechanism == Some(CliAuthMechanism::ApiKey);
+        if rolled_back {
+            client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
+            cache::record_cooldown(crate::utils::now_unix());
+            record_outcome(app, "rolled_back", stored_api_key_removal, None, None);
+            close(app);
+            let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
+            let message = "Sign-in resolved a different organization than your API key, so Vibe stayed on your existing API key.";
+            local::add_warning(&mut app.view.transcript, &id, message);
+            crate::ui::notice::show(
+                app,
+                Severity::Warning,
+                "Kept your existing API key (different organization)",
+                COMPLETED_NOTICE_SECS,
+            );
+            return;
+        }
         client.set_cli_auth_mechanism(cli_auth_mechanism.unwrap_or(CliAuthMechanism::Oidc));
-        record_outcome(app, "completed", stored_api_key_removal);
+        record_outcome(app, "completed", stored_api_key_removal, None, None);
         close(app);
         app.whoami.clear();
         crate::post_ready::fetch(app, client);
         let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
-        let message = completed_message(stored_api_key_removal);
-        let severity = if matches!(
+        let message = completed_message(stored_api_key_removal, shell_api_key_preserved);
+        let is_warning = matches!(
             stored_api_key_removal,
             Some(
                 StoredApiKeyRemoval::AccountMismatch
@@ -72,7 +93,8 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
                     | StoredApiKeyRemoval::Failed
                     | StoredApiKeyRemoval::Skipped
             )
-        ) {
+        );
+        let severity = if is_warning {
             local::add_warning(&mut app.view.transcript, &id, message);
             Severity::Warning
         } else {
@@ -88,6 +110,9 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
         return;
     }
     if !app.oidc_migration.open {
+        if let SignInEvent::OidcTenantSelectionRequired { attempt_id, .. } = event.event {
+            tenant::reconcile_closed_selection(app, client, attempt_id);
+        }
         return;
     }
     match event.event {
@@ -122,8 +147,18 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
                 view.status = status_label(&status, view.is_device_flow).to_owned();
             }
         }
-        SignInEvent::Failed { message } => {
-            record_outcome(app, "failed", None);
+        SignInEvent::Failed {
+            message,
+            error_type,
+            error_reason,
+        } => {
+            record_outcome(
+                app,
+                "failed",
+                None,
+                error_type.as_deref(),
+                error_reason.as_deref().or(error_type.as_deref()),
+            );
             cache::record_cooldown(crate::utils::now_unix());
             close(app);
             let id = format!("rs-oidc-migration-{}", app.view.transcript.revision());
@@ -135,39 +170,81 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
                 ),
             );
         }
+        SignInEvent::OidcTenantSelectionRequired {
+            attempt_id,
+            tenants,
+            current,
+            suggested,
+        } => tenant::enter_select_tenant(app, attempt_id, tenants, current, suggested),
+        SignInEvent::OidcTenantSelectionFailed { message } => {
+            tenant::apply_selection_failed(app, message);
+        }
         SignInEvent::OidcCompleted { .. } | SignInEvent::Completed { .. } => {}
     }
 }
 
-fn completed_message(removal: Option<StoredApiKeyRemoval>) -> &'static str {
-    match removal {
-        None => "Switched to Mistral account sign-in (OIDC).",
-        Some(StoredApiKeyRemoval::Removed) => {
+fn completed_message(
+    removal: Option<StoredApiKeyRemoval>,
+    shell_api_key_preserved: bool,
+) -> &'static str {
+    match (removal, shell_api_key_preserved) {
+        (None, true) => {
+            "Switched to Mistral account sign-in (OIDC). Your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (Some(StoredApiKeyRemoval::Removed), true) => {
+            "Switched to Mistral account sign-in (OIDC). Removed your local stored API key; your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (Some(StoredApiKeyRemoval::Skipped), true) => {
+            "Switched to Mistral account sign-in (OIDC). Your local API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (None, false) => "Switched to Mistral account sign-in (OIDC).",
+        (Some(StoredApiKeyRemoval::Removed), false) => {
             "Switched to Mistral account sign-in (OIDC). Removed your local stored API key."
         }
-        Some(StoredApiKeyRemoval::Skipped) => {
+        (Some(StoredApiKeyRemoval::Skipped), false) => {
             "Switched to Mistral account sign-in (OIDC). Your local API key was kept."
         }
-        Some(StoredApiKeyRemoval::AccountMismatch) => {
+        (Some(StoredApiKeyRemoval::AccountMismatch), true) => {
+            "Switched to Mistral account sign-in (OIDC). Your API key belongs to a different workspace or account and was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (Some(StoredApiKeyRemoval::AccountMismatch), false) => {
             "Switched to Mistral account sign-in (OIDC). Your local API key belongs to a different workspace or account and was kept."
         }
-        Some(StoredApiKeyRemoval::Unverified) => {
+        (Some(StoredApiKeyRemoval::Unverified), true) => {
+            "Switched to Mistral account sign-in (OIDC). Could not verify account ownership, so your API key was kept; your shell MISTRAL_API_KEY was left untouched for other tools."
+        }
+        (Some(StoredApiKeyRemoval::Unverified), false) => {
             "Switched to Mistral account sign-in (OIDC). Could not verify account ownership, so your local API key was kept."
         }
-        Some(StoredApiKeyRemoval::Failed) => {
+        (Some(StoredApiKeyRemoval::Failed), _) => {
             "Switched to Mistral account sign-in (OIDC). Could not remove your local stored API key; it was kept."
         }
     }
 }
 
-fn record_outcome(app: &App, outcome: &str, removal: Option<StoredApiKeyRemoval>) {
+fn record_outcome(
+    app: &App,
+    outcome: &str,
+    removal: Option<StoredApiKeyRemoval>,
+    error_type: Option<&str>,
+    error_reason: Option<&str>,
+) {
+    let mut props = json!({
+        "outcome": outcome,
+        "api_key_removal": removal.map_or("skipped", StoredApiKeyRemoval::as_wire),
+    });
+    if let Some(map) = props.as_object_mut() {
+        if let Some(error_type) = error_type {
+            map.insert("error_type".into(), json!(error_type));
+        }
+        if let Some(error_reason) = error_reason {
+            map.insert("error_reason".into(), json!(error_reason));
+        }
+    }
     telemetry::record(
         app,
         telemetry::event::OIDC_MIGRATION_OUTCOME,
-        telemetry::bmap(json!({
-            "outcome": outcome,
-            "api_key_removal": removal.map_or("skipped", StoredApiKeyRemoval::as_wire),
-        })),
+        telemetry::bmap(props),
     );
 }
 
@@ -179,7 +256,7 @@ pub(super) fn copy_active_link(app: &mut App) {
             .or(view.sign_in_url.as_deref())
             .or(view.verification_uri.as_deref())
             .map(str::to_owned),
-        Phase::Prompt => None,
+        Phase::Prompt | Phase::SelectTenant(_) => None,
     };
     let Some(url) = target else {
         return;

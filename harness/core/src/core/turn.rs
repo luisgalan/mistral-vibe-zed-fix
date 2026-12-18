@@ -11,7 +11,7 @@ use crate::core::error::CoreError;
 use self::completion::candidate::{
     AcceptedCompletion, AcceptedCompletionContinuation, CandidateContext, CandidateHooks,
     CandidateTurn, CompletionEvent, CompletionFinish, CompletionResolution, CompletionTransition,
-    CompletionWait, parse_completion_result, resolve_completion,
+    CompletionWait, RetryBudget, parse_completion_result, resolve_completion,
 };
 use self::completion::{AgentCompletionPlan, AgentCompletionRequest, plan_agent_completion};
 use self::lifecycle_hooks::{
@@ -105,6 +105,8 @@ pub(crate) enum TurnEvent {
         action_id: String,
         call_id: String,
         report: ReportedToolResult,
+        /// How long the tool ran, when the Runtime measured it.
+        reported_duration_ms: Option<u64>,
     },
     Filesystem {
         action_id: String,
@@ -251,7 +253,15 @@ pub(crate) fn dispatch(
             action_id,
             call_id,
             report,
-        } => finish_pending_tool(state, action_id, call_id, report, determinism),
+            reported_duration_ms,
+        } => finish_pending_tool(
+            state,
+            action_id,
+            call_id,
+            report,
+            reported_duration_ms,
+            determinism,
+        ),
         TurnEvent::Filesystem { action_id, result } => {
             finish_pending_filesystem(state, action_id, result)
         }
@@ -414,6 +424,7 @@ fn finish_pending_tool(
     action_id: String,
     call_id: String,
     report: ReportedToolResult,
+    reported_duration_ms: Option<u64>,
     determinism: DeterminismContext,
 ) -> Result<Outcome, CoreError> {
     if !state.pending_tool_call_matches(&action_id, &call_id) {
@@ -439,7 +450,14 @@ fn finish_pending_tool(
         return Err(invalid_state(state));
     };
     let tools = state.tool_context()?;
-    let resolution = finish_tool_batch_action(tools, batch, &action_id, result, determinism)?;
+    let resolution = finish_tool_batch_action(
+        tools,
+        batch,
+        &action_id,
+        result,
+        reported_duration_ms,
+        determinism,
+    )?;
     apply_tool_batch_transition(state, resolution)
 }
 
@@ -657,8 +675,14 @@ fn apply_completion_event(
                     state.config().settings.turn.max_iterations,
                     state.config().settings.turn.output_limit_recovery,
                     active.output_limit_retries,
+                    active.text_tool_call_retries,
+                    active.output_type.is_some(),
                 ),
-                CandidateHooks::new(post_llm_hook_binding_ids, post_agent_hook_binding_ids),
+                CandidateHooks::new(
+                    post_llm_hook_binding_ids,
+                    post_agent_hook_binding_ids,
+                    state,
+                ),
                 tools,
                 determinism,
             ),
@@ -687,7 +711,7 @@ fn apply_completion_transition(
             action_id,
             next_iteration,
             feedback,
-            output_limit,
+            budget,
         } => {
             let mut outcome = Outcome::quiet();
             outcome.observe(Observation::AgentCompletionCandidateDiscarded {
@@ -697,8 +721,10 @@ fn apply_completion_transition(
             });
             let active = state.require_active_mut()?;
             active.iterations = next_iteration;
-            if output_limit {
-                active.output_limit_retries += 1;
+            match budget {
+                RetryBudget::Hook => {}
+                RetryBudget::OutputLimit => active.output_limit_retries += 1,
+                RetryBudget::TextToolCall => active.text_tool_call_retries += 1,
             }
             // The discarded candidate leaves the context at the boundary its
             // request ended on, so context a hook sent precedes the feedback,
@@ -825,7 +851,9 @@ fn apply_accepted_completion(
         candidate,
         continuation,
     } = accepted;
-    state.require_active_mut()?.iterations = next_iteration;
+    let active = state.require_active_mut()?;
+    active.iterations = next_iteration;
+    active.text_tool_call_retries = 0;
     record_reply_size(state, input_tokens, context_tokens)?;
     record_committed_usage(state, usage.as_deref());
     state.context.push_in_current_turn(message);
@@ -1252,6 +1280,7 @@ fn start_turn(
             pending_context: Vec::new(),
             model_input_ready: false,
             output_limit_retries: 0,
+            text_tool_call_retries: 0,
             output_type,
             delivered_steering: 0,
             input_reduced: false,
@@ -1364,6 +1393,7 @@ fn commit_turn(
         pending_context: Vec::new(),
         model_input_ready: true,
         output_limit_retries: 0,
+        text_tool_call_retries: 0,
         output_type,
         delivered_steering: 0,
         input_reduced: false,

@@ -12,6 +12,7 @@ from pydantic import JsonValue
 if TYPE_CHECKING:
     from vibe.setup.auth._oidc_migration import OidcMigrationEligibility
 
+from vibe.app_server._config_errors import UserConfigError
 from vibe.app_server._dispatch import DispatchResult
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server.events import AppServerEvent
@@ -216,6 +217,7 @@ class ResolvedConnector:
     auth_action: ConnectorAuthAction
     tools: tuple[ResolvedConnectorTool, ...]
     diagnostics: tuple[str, ...] = ()
+    is_builtin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +405,11 @@ class SessionBackendError(Exception):
             f"Cannot load the Vibe config. {problem}",
             {"kind": "configuration"},
         )
+
+    @classmethod
+    def user_config(cls, error: UserConfigError) -> SessionBackendError:
+        """The request failure for a config the user can fix."""
+        return cls(error.code, error.message, error.data)
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,6 +686,14 @@ class SessionBackendTurnWork(Protocol):
     def has_turn_work(self) -> bool: ...
 
 
+@runtime_checkable
+class SessionBackendRuntimeGeneration(Protocol):
+    """Opaque per-attachment runtime generation token stamped when a session opens."""
+
+    @property
+    def runtime_generation(self) -> str | None: ...
+
+
 type OwnTurnStatus = Literal["running", "waiting_for_user", "none"]
 
 
@@ -888,6 +903,15 @@ class SessionBackendHost(Protocol):
     ) -> SessionTitleUpdateResponse: ...
 
     async def shutdown(self) -> None: ...
+
+
+@runtime_checkable
+class SessionBackendHostMailbox(Protocol):
+    """Optional durable inbox for a session no process can open."""
+
+    async def leave_session_message(
+        self, session_id: str, enqueue: dict[str, Any]
+    ) -> None: ...
 
 
 @runtime_checkable

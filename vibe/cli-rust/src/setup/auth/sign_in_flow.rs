@@ -68,9 +68,21 @@ pub enum SignInEvent {
     OidcCompleted {
         cli_auth_mechanism: Option<CliAuthMechanism>,
         stored_api_key_removal: Option<StoredApiKeyRemoval>,
+        shell_api_key_preserved: bool,
+    },
+    OidcTenantSelectionRequired {
+        attempt_id: String,
+        tenants: Vec<super::oidc_tenants::OidcTenantOption>,
+        current: Option<super::oidc_tenants::OidcTenantRef>,
+        suggested: Option<super::oidc_tenants::OidcTenantRef>,
+    },
+    OidcTenantSelectionFailed {
+        message: String,
     },
     Failed {
         message: String,
+        error_type: Option<String>,
+        error_reason: Option<String>,
     },
 }
 

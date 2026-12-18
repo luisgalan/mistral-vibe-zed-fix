@@ -206,6 +206,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     ProviderRetry,
     SessionConfig,
     SessionWorkspace,
+    with_agent_operations_of,
     with_idle_start_guidance,
 )
 from mistralai_vibe_local_harness.vibe._session_events import (
@@ -444,6 +445,8 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         # (``turn_start_boundary``), take it before the lifecycle lock, so
         # neither waits behind interrupts and other lifecycle work.
         self._turn_start_lock = asyncio.Lock()
+        # Turn starts waiting for or holding that lock, a boundary not counted.
+        self._turn_starts_under_way = 0
         self._promotion_conflict_id: str | None = None
         # The turn this session reserved, held until Core accepts it or it ends.
         self._reserved_turn_id: str | None = None
@@ -966,6 +969,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
                 "task_id": config.task_id,
                 "plugins": config.plugins,
                 "capabilities": capabilities,
+                "settings": with_agent_operations_of(config.settings, current.settings),
             },
             deep=True,
         )
@@ -1504,9 +1508,13 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
                     foreign_hook_handlers,
                 )
             self._widened_roots = ()
-            await self._adopt_relocated_plugin_provider(
+            await self._adopt_plugin_provider(
                 plugin_provider, release_plugins, read_plugin_info
             )
+            if runtime is not None:
+                # After the adoption: the rebind goes through the Session's
+                # provider, which must be the destination's by now.
+                await self.reconfigure_subagents(config.local)
             return self._snapshot(history_limit)
 
     def _relocate_ephemeral_locked(
@@ -1628,26 +1636,50 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         self._client_tools.withhold(config.core)
         self._session_metadata = metadata
         self._active_model = model
-        await self.reconfigure_subagents(config.local)
 
-    async def _adopt_relocated_plugin_provider(
+    async def _adopt_plugin_provider(
         self,
         provider: SessionPluginProvider | None,
         release_plugins: Callable[[], Awaitable[None]] | None,
         read_plugin_info: Callable[[], Awaitable[PluginInfo]] | None,
     ) -> None:
+        """Make ``provider``, which already bound this Session's set, its owner."""
         previous_provider = self._plugin_provider
         self._plugin_provider = provider
         self._release_plugins = release_plugins
         self._read_plugin_info = read_plugin_info
         if previous_provider is provider:
             return
-        # Do not call the previous release callable here: the new provider's
-        # bind already overwrote the session's entry in the provider's bound
-        # set, so release would pop the NEW binding and delete the .runtime
-        # directory the new binding just set up. The old binding's MCP
-        # connections are stale — the session has been relocated — and will
-        # be reaped when the old process context exits.
+        # The previous release callable is never called here: providers stage
+        # each session's runtime files under the same per-session folder, so
+        # after the new provider's bind it would delete the ``.runtime``
+        # directory that bind just set up. ``adopt_plugin_provider`` releases
+        # the previous provider before the new bind; a relocation leaves the
+        # previous set to be reaped when the old process context exits.
+
+    def _unpromoted_plugin_lock(self) -> PluginLockV1:
+        """The lock of the set a Session not promoted yet will promote with."""
+        if self._runtime is not None or self._promote_on_start is None:
+            self._raise_not_implemented("promoted plugin provider adoption")
+        binding = self._pending_plugin_binding or empty_plugin_binding()
+        return binding.lock
+
+    async def _adopt_unpromoted_plugins(
+        self,
+        plugins: SessionPluginBinding,
+        provider: SessionPluginProvider,
+        release_plugins: Callable[[], Awaitable[None]],
+        read_plugin_info: Callable[[], Awaitable[PluginInfo]],
+    ) -> None:
+        """Promote with ``plugins``, which ``provider`` bound, and own them there.
+
+        No turn check: a Session not promoted yet runs no Turn, and a reserved
+        one promotes with the set in place when it starts.
+        """
+        if self._runtime is not None or self._promote_on_start is None:
+            self._raise_not_implemented("promoted plugin provider adoption")
+        self._pending_plugin_binding = plugins
+        await self._adopt_plugin_provider(provider, release_plugins, read_plugin_info)
 
     @property
     def _bound_plugin_provider(self) -> SessionPluginProvider | None:
@@ -1866,6 +1898,24 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             reserved is not None and not reserved.done()
         )
 
+    def _turn_start_under_way(self) -> bool:
+        """A Turn is being started, an idle one included, and has not reached
+        Core yet.
+        """
+        return self._turn_starts_under_way > 0 or any(
+            not task.done() for task in self._idle_turn_start_tasks
+        )
+
+    @asynccontextmanager
+    async def _turn_starting(self) -> AsyncIterator[None]:
+        """Hold the turn-start lock for a Turn start, counted from the wait on."""
+        self._turn_starts_under_way += 1
+        try:
+            async with self._turn_start_lock:
+                yield
+        finally:
+            self._turn_starts_under_way -= 1
+
     async def _wait_for_pending_turns(self) -> None:
         reserved = self._reserved_turn_task
         tasks = tuple(task for task in self._turn_tasks if not task.done()) + (
@@ -1904,7 +1954,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
     @asynccontextmanager
     async def _locked_turn_start(self) -> AsyncIterator[None]:
         """Settle the Turn configuration, then lock other lifecycle changes while a Turn starts."""
-        async with self._turn_start_lock:
+        async with self._turn_starting():
             await self._settle_turn_configuration()
             # A subagent's own Turn, an idle start or one a client starts on it,
             # takes its root's current tools too, as a Turn its parent starts does.
@@ -2284,7 +2334,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         newly created session visible while guaranteeing that no model or tool
         work starts against the pre-preparation cwd.
         """
-        async with self._turn_start_lock, self._lifecycle_lock:
+        async with self._turn_starting(), self._lifecycle_lock:
             self._require_session(params.session_id)
             if params.turn.session_id != params.session_id:
                 raise ValueError("Deferred Turn session IDs must match")
@@ -2544,7 +2594,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
                 self._publish_failed_turn(reserved_payload.turn_id, exc)
             return
 
-        async with self._turn_start_lock, self._lifecycle_lock:
+        async with self._turn_starting(), self._lifecycle_lock:
             if self._reserved_turn_id != reserved_payload.turn_id:
                 return
             try:
@@ -2980,17 +3030,11 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         self._reject_held_turn()
         if getattr(raw, "as_context", False):
             return await self._steer_turn_with_context(raw, expected_turn_id)
-        # A Turn scheduled but not in Core yet, such as one an idle input
-        # starts, is steered once Core holds it.
-        runtime = self._runtime
-        if runtime is None or runtime.inspection.active_turn_id != expected_turn_id:
-            await self.wait_for_turn_admission(expected_turn_id)
+        await self._wait_for_turn_in_core(expected_turn_id)
         active_turn_id = self.active_turn_id
-        if active_turn_id != expected_turn_id:
-            raise HarnessStaleTurnError(active_turn_id)
         runtime = self._runtime
-        if runtime is None:
-            self._raise_not_implemented("steer_turn")
+        if active_turn_id != expected_turn_id or runtime is None:
+            raise HarnessStaleTurnError(active_turn_id)
         content = _rust_content_blocks(
             raw.message,
             getattr(raw, "client_user_message_id", None),
@@ -3053,8 +3097,7 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         if not content:
             raise ValueError("Unified Harness context steering requires content")
         extends_turn = bool(getattr(raw, "extends_turn", False))
-        # A Turn scheduled but not in Core yet is steered once Core holds it.
-        await self.wait_for_turn_admission(expected_turn_id)
+        await self._wait_for_turn_in_core(expected_turn_id)
         runtime = self._runtime
         if runtime is None and not extends_turn:
             async with self._lifecycle_lock:
@@ -3516,6 +3559,17 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             raise RuntimeError("Session has no attached lease for tree deletion")
         self._lease = None
         return lease
+
+    def _unsaved_listing_metadata(self) -> SessionMetadataV1 | None:
+        """The metadata an unsaved session lists under once it accepted a turn:
+        a first turn waiting on a new worktree saves it only after the setup.
+        A copy: the listing reads it in a worker thread while the setup moves
+        the session to its worktree.
+        """
+        metadata = self._session_metadata
+        if not self.ephemeral or self._reserved_turn_id is None or metadata is None:
+            return None
+        return metadata.model_copy(deep=True)
 
     def _listing_for_host(self) -> tuple[PublicSession, DurableSessionRuntime | None]:
         # Not copied: a published state is replaced, never mutated in place.
@@ -4172,6 +4226,21 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         self._turn_admissions[payload.turn_id] = admitted
         task.add_done_callback(forget_admission)
         task.add_done_callback(self._clear_finished_turn_task)
+
+    async def _wait_for_turn_in_core(self, turn_id: str) -> None:
+        """Wait until a reserved or scheduled turn is in Core, or has ended.
+
+        A deferred turn first waits out its preparation, which ends when it is
+        interrupted or the session shuts down, then its admission to Core.
+        Raises ``HarnessStaleTurnError`` when the session closed meanwhile.
+        """
+        if self._reserved_turn_id == turn_id:
+            await self.wait_for_reserved_turn()
+        runtime = self._runtime
+        if runtime is None or runtime.inspection.active_turn_id != turn_id:
+            await self.wait_for_turn_admission(turn_id)
+        if self._closed:
+            raise HarnessStaleTurnError(self.active_turn_id)
 
     async def wait_for_turn_admission(self, turn_id: str) -> None:
         """Wait until Core accepted a scheduled turn, or the turn ended.

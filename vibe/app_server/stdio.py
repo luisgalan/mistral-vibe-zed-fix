@@ -34,15 +34,23 @@ async def serve_stdio(
     agent_socket: AgentSocketMount | None = None,
     end_on_sigterm: bool = False,
     tune_gc: bool = False,
+    target_sessions_possible: bool = True,
     startup_started_at: float | None = None,
+    configure_stack: bool = True,
 ) -> None:
     """``end_on_sigterm``: SIGTERM ends the input as its end does; the process
     exits once serving has wound down. ``tune_gc``: freeze the loaded modules
     out of garbage collection and collect less often. Both for the process's
-    own server only.
+    own server only. ``target_sessions_possible`` is false when the client
+    opens no Session: the GC tuning then never loads the target runtime.
+    ``configure_stack`` is false when the console entry point already applied
+    the launching environment before loading dotenv values.
     """
+    from vibe._thread_stack import configure_thread_stack
     from vibe.app_server.transport import StdioJsonRpcTransport
 
+    if configure_stack:
+        configure_thread_stack()
     transport: JsonRpcTransport = (
         StdioJsonRpcTransport.from_standard_streams()
         if reader is None or writer is None
@@ -70,6 +78,7 @@ async def serve_stdio(
             additional_builtin_plugin_roots=additional_builtin_plugin_roots,
             agent_socket=agent_socket,
             tune_gc=tune_gc,
+            target_sessions_possible=target_sessions_possible,
             startup_started_at=startup_started_at,
         )
 
@@ -81,11 +90,13 @@ async def _serve(
     additional_builtin_plugin_roots: Sequence[Path],
     agent_socket: AgentSocketMount | None,
     tune_gc: bool,
+    target_sessions_possible: bool = True,
     startup_started_at: float | None = None,
 ) -> None:
     from vibe._experimental_harness import require_experimental_harness
     from vibe.app_server._process_services import ProcessServices, StartupTiming
     from vibe.app_server._serving import serve_with
+    from vibe.utils.api_keys import process_keyring_reads
 
     require_experimental_harness()
 
@@ -94,7 +105,7 @@ async def _serve(
 
         # Once what serving imports is loaded, and before any service exists,
         # so the freeze keeps little but modules.
-        tune_gc_for_serving()
+        await tune_gc_for_serving(target_sessions_possible=target_sessions_possible)
 
     startup_timing = (
         None
@@ -111,13 +122,17 @@ async def _serve(
     services = ProcessServices.create(startup_timing=startup_timing)
     try:
         services.worktrees.schedule_startup_sweep()
-        await serve_with(
-            transport,
-            services,
-            multiplex=multiplex,
-            additional_builtin_plugin_roots=additional_builtin_plugin_roots,
-            agent_socket=agent_socket,
-        )
+        if tune_gc:
+            # The tuned collector leaves closed sessions' cycles for a long while.
+            services.released_session_gc.start(services.open_sessions)
+        with process_keyring_reads().off_loop(on_read=services.config_changes.publish):
+            await serve_with(
+                transport,
+                services,
+                multiplex=multiplex,
+                additional_builtin_plugin_roots=additional_builtin_plugin_roots,
+                agent_socket=agent_socket,
+            )
     finally:
         await services.close()
 
@@ -157,6 +172,23 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--cli-plugins",
         action="store_true",
         help="Also load the built-in plugins of the Vibe CLI, which passes it.",
+    )
+    parser.add_argument(
+        "--no-target-preload",
+        action="store_true",
+        help=(
+            "Do not load the target runtime before serving, for a client that "
+            "opens no Session (the Vibe CLI's `config`, `mcp` and `logout` "
+            "commands)."
+        ),
+    )
+    parser.add_argument(
+        "--disable-external-monitoring",
+        action="store_true",
+        help=(
+            "Disable GrowthBook experiments, Vibe product analytics, crash "
+            "reports and OpenTelemetry export for this server process."
+        ),
     )
     args = parser.parse_args(argv)
     if args.shared:
@@ -205,7 +237,31 @@ def main(argv: Sequence[str] | None = None) -> None:
     started_at = time.monotonic()
     _scrub_internal_malloc_env()
     args = parse_arguments(argv)
+    if args.shared and argv is None:
+        # First: on Windows, out of a launcher's job, before anything else
+        # runs twice (``_shared_restart``).
+        from vibe.app_server._shared_restart import restart_out_of_launcher_job
+
+        exit_code = restart_out_of_launcher_job()
+        if exit_code is not None:
+            sys.exit(exit_code)
+    from vibe._thread_stack import configure_thread_stack
+
+    try:
+        configure_thread_stack()
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    from vibe.core.config._external_monitoring import (
+        external_monitoring_disabled_by_env,
+        set_external_monitoring_disabled,
+    )
     from vibe.core.paths import bootstrap_vibe_home
+
+    set_external_monitoring_disabled(
+        args.disable_external_monitoring or external_monitoring_disabled_by_env()
+    )
 
     if args.shared:
         # Before the home gate creates anything in it: run as another user
@@ -263,10 +319,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         asyncio.run(
             serve_stdio(
                 multiplex=args.multiplex,
+                configure_stack=False,
                 additional_builtin_plugin_roots=_builtin_plugin_roots(args),
                 agent_socket=agent_socket,
                 end_on_sigterm=True,
                 tune_gc=True,
+                target_sessions_possible=not args.no_target_preload,
                 startup_started_at=started_at,
             )
         )

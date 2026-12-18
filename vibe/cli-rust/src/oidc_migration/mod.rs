@@ -2,22 +2,25 @@
 
 pub mod cache;
 mod flow;
+mod tenant;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::{json, Value};
 
 use crate::app::App;
 use crate::clock::UiInstant;
 use crate::focus::Focus;
-use crate::option_list::{OptionList, SingleAction};
+use crate::option_list::{OptionList, OptionView, SingleAction};
+use crate::selection::{self, RegionId};
 use crate::server::Client;
 use crate::setup::auth::oidc::OidcCancel;
 use crate::setup::auth::sign_in_flow::SignInEvent;
+use crate::setup::auth::tenant_picker::{PickerOutcome, TenantPicker};
 use crate::telemetry;
 
 pub use flow::apply_event;
@@ -46,11 +49,20 @@ pub struct SignInView {
     pub status: String,
 }
 
+/// State while the user picks an organization and workspace after OIDC sign-in.
+#[derive(Default)]
+pub struct SelectTenantView {
+    pub attempt_id: String,
+    pub picker: TenantPicker,
+    pub submitting: bool,
+}
+
 #[derive(Default)]
 pub enum Phase {
     #[default]
     Prompt,
     SigningIn(SignInView),
+    SelectTenant(SelectTenantView),
 }
 
 /// Bottom-app state for the soft OIDC migration prompt.
@@ -58,11 +70,28 @@ pub enum Phase {
 pub struct OidcMigrationApp {
     pub open: bool,
     pub offered_this_session: bool,
+    pub is_payg_plan: bool,
     pub phase: Phase,
     pub list: OptionList<SingleAction>,
     pub opened_at: Option<UiInstant>,
     pub generation: u64,
     pub cancel: Option<OidcCancel>,
+}
+
+impl OidcMigrationApp {
+    pub fn active_list(&self) -> &dyn OptionView {
+        match &self.phase {
+            Phase::SelectTenant(view) => view.picker.active_list(),
+            _ => &self.list,
+        }
+    }
+
+    pub fn list_at(&self, at: (u16, u16)) -> &dyn OptionView {
+        match &self.phase {
+            Phase::SelectTenant(view) => view.picker.list_at(at),
+            _ => &self.list,
+        }
+    }
 }
 
 /// Whether `now` is still within the post-open input guard window.
@@ -78,6 +107,11 @@ pub fn input_guarded(app: &App) -> bool {
 /// Whether `account/read` flagged this CLI user as eligible for soft OIDC migration.
 pub fn server_offers_migration(account: &Value) -> bool {
     account.get("offerOidcMigration").and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether `account/read` describes an API (PAYG) plan rather than a Vibe chat plan.
+pub fn account_is_payg(account: &Value) -> bool {
+    account.pointer("/plan/kind").and_then(Value::as_str) == Some("api")
 }
 
 /// Pure eligibility gate combining server signal, session freshness, TTY, and local suppression.
@@ -106,6 +140,7 @@ pub fn maybe_open(app: &mut App, account: &Value) {
     }
     app.oidc_migration.open = true;
     app.oidc_migration.offered_this_session = true;
+    app.oidc_migration.is_payg_plan = account_is_payg(account);
     app.oidc_migration.phase = Phase::Prompt;
     app.oidc_migration.list.select(DEFAULT_CHOICE);
     app.oidc_migration.opened_at = Some(crate::clock::now());
@@ -132,6 +167,17 @@ pub fn dismiss_for_typing(app: &mut App, key: &KeyEvent) -> bool {
     true
 }
 
+/// Paste into the tenant-picker filter when `Phase::SelectTenant` is active.
+pub fn paste(app: &mut App, text: &str) -> bool {
+    let Phase::SelectTenant(view) = &mut app.oidc_migration.phase else {
+        return false;
+    };
+    if !view.submitting {
+        view.picker.paste(text);
+    }
+    true
+}
+
 /// Close the prompt for this session when the user pastes text so it reaches the composer.
 pub fn dismiss_for_paste(app: &mut App) -> bool {
     if !matches!(app.oidc_migration.phase, Phase::Prompt) {
@@ -144,7 +190,7 @@ pub fn dismiss_for_paste(app: &mut App) -> bool {
 /// Handle a key press while `Focus::OidcMigration` is active.
 pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
     let plain = key.modifiers.is_empty();
-    match &app.oidc_migration.phase {
+    match &mut app.oidc_migration.phase {
         Phase::Prompt => {
             if input_guarded(app) {
                 return;
@@ -161,6 +207,19 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
             KeyCode::Enter if key.modifiers == KeyModifiers::NONE => flow::reopen_browser(app),
             _ => {}
         },
+        Phase::SelectTenant(view) => {
+            if view.submitting {
+                return;
+            }
+            match view.picker.handle_key(key) {
+                PickerOutcome::None => {}
+                PickerOutcome::Selected {
+                    organization_id,
+                    workspace_id,
+                } => tenant::submit_tenant(app, client, organization_id, workspace_id),
+                PickerOutcome::Skipped => tenant::skip_tenant_selection(app, client),
+            }
+        }
     }
 }
 
@@ -179,10 +238,42 @@ pub fn snooze(app: &mut App) {
     close(app);
 }
 
-/// Handle mouse click selection on the prompt list.
-pub fn select(app: &mut App, client: &Arc<Client>) {
-    if matches!(app.oidc_migration.phase, Phase::Prompt) && !input_guarded(app) {
-        choose(app, client, app.oidc_migration.list.selected());
+/// Scroll the tenant-picker pane under the cursor (or focused pane) on mouse wheel.
+pub fn wheel(app: &mut App, down: bool) {
+    let at = app.view.mouse_position;
+    if let Phase::SelectTenant(view) = &mut app.oidc_migration.phase {
+        if !view.submitting {
+            view.picker.handle_wheel(down, at);
+        }
+    }
+}
+
+/// Handle a routed mouse event on the prompt or split-pane tenant picker.
+pub fn mouse(app: &mut App, client: &Arc<Client>, event: MouseEvent) {
+    if matches!(app.oidc_migration.phase, Phase::Prompt) {
+        if crate::mouse::option_gesture(app, event, RegionId::BottomApp, |app| {
+            &mut app.oidc_migration.list
+        })
+        .is_some()
+            && !input_guarded(app)
+        {
+            choose(app, client, app.oidc_migration.list.selected());
+        }
+        return;
+    }
+    let outcome = match &mut app.oidc_migration.phase {
+        Phase::SelectTenant(view) if !view.submitting => view.picker.handle_mouse(event),
+        _ => return,
+    };
+    if matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
+        selection::clear_region(app, RegionId::BottomApp);
+    }
+    if let PickerOutcome::Selected {
+        organization_id,
+        workspace_id,
+    } = outcome
+    {
+        tenant::submit_tenant(app, client, organization_id, workspace_id);
     }
 }
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import IO
 
 import pytest
@@ -148,6 +150,40 @@ def test_posix_pty_helper_flag_runs_the_harness_pty_helper(
     assert exit_info.value.code == 127
 
 
+@_POSIX_ONLY
+def test_output_discard_flag_runs_early_in_acp_entrypoint_script() -> None:
+    pipe_r, pipe_w = os.pipe()
+    script_path = Path(entrypoint.__file__).resolve()
+    env = {**os.environ, "PYTHONPATH": str(script_path.parents[2])}
+    with os.fdopen(pipe_w, "wb") as pipe_writer:
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--internal-output-discard",
+                    str(pipe_r),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                pass_fds=(pipe_r,),
+                env=env,
+            )
+        finally:
+            os.close(pipe_r)
+        try:
+            pipe_writer.write(b"x" * (256 * 1024))
+            pipe_writer.close()
+            _, stderr = proc.communicate(timeout=5.0)
+            assert proc.returncode == 0
+            assert stderr == b""
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+
 def test_setup_help_mentions_sign_in_and_api_key(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -165,6 +201,59 @@ def pipe() -> Iterator[tuple[IO[str], IO[str]]]:
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd) as reader, os.fdopen(write_fd, "w") as writer:
         yield reader, writer
+
+
+def test_acp_policy_runs_before_bootstrap(
+    pipe: tuple[IO[str], IO[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe import _thread_stack
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        _thread_stack, "configure_thread_stack", lambda: calls.append("policy")
+    )
+    reader, writer = pipe
+    with pytest.raises(AssertionError, match="ACP startup ran"):
+        _start_acp(monkeypatch, reader, writer)
+    assert calls == ["policy"]
+
+
+def test_acp_policy_error_stays_off_stdout(
+    pipe: tuple[IO[str], IO[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from vibe import _thread_stack
+
+    def fail() -> None:
+        raise ValueError("VIBE_MUSL_THREAD_STACK_SIZE requires decimal bytes")
+
+    monkeypatch.setattr(_thread_stack, "configure_thread_stack", fail)
+    reader, writer = pipe
+    with pytest.raises(SystemExit) as caught:
+        _start_acp(monkeypatch, reader, writer)
+    assert caught.value.code == 1
+    assert "VIBE_MUSL_THREAD_STACK_SIZE" in capsys.readouterr().err
+    writer.close()
+    assert reader.read() == ""
+
+
+@pytest.mark.parametrize(
+    "arguments", [["--setup"], ["--setup-app-server"], ["--internal-background-worker"]]
+)
+def test_acp_special_routes_do_not_apply_normal_policy(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str]
+) -> None:
+    from vibe import _thread_stack
+
+    monkeypatch.setattr(_thread_stack, "configure_thread_stack", _forbid)
+    monkeypatch.setattr("sys.argv", ["vibe-acp", *arguments])
+    monkeypatch.setattr(entrypoint, "_run_setup", lambda: None)
+    monkeypatch.setattr("vibe.app_server.stdio.main", lambda _: None)
+    monkeypatch.setattr(
+        "vibe.app_server._background_worker_process.main", lambda _: None
+    )
+    entrypoint.main()
 
 
 def _start_acp(

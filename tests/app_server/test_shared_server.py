@@ -46,9 +46,15 @@ from vibe._experimental_harness import ExperimentalHarnessUnavailableError
 from vibe.app_server import _shared_server, _shared_serving
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._peer_process import FileId
+from vibe.app_server._released_session_gc import runs_a_turn
 from vibe.app_server._run_dir import SharedEndpoint, boot_id, machine_id
-from vibe.app_server._shared_access import AccessChecks, CheckThreads, SharedPeerChecks
-from vibe.app_server._shared_hello import NotAllowedReason
+from vibe.app_server._shared_access import (
+    AccessChecks,
+    CheckThreads,
+    SharedPeerChecks,
+    check_wait_s,
+)
+from vibe.app_server._shared_hello import HelloGreeter, HelloIntent, NotAllowedReason
 from vibe.app_server._shared_server import (
     EXIT_LOST_ELECTION,
     EXIT_REFUSED,
@@ -62,6 +68,7 @@ from vibe.app_server._shared_server import (
     take_lifetime_lock,
 )
 from vibe.app_server._shared_serving import SharedListenerServer
+from vibe.app_server._termination import TERMINATION_DEADLINE_S
 from vibe.app_server._turns_in_flight_peers import APP_SERVERS
 from vibe.app_server.stdio import parse_arguments
 from vibe.app_server.transport import JsonRpcTransport
@@ -837,12 +844,55 @@ async def test_connect_from_another_program_is_refused(
 
 
 @pytest.mark.asyncio
+async def test_a_burst_of_connects_is_checked_in_turn_not_refused(
+    in_process_setup: SharedServerSetup,
+) -> None:
+    """Many CLIs started at once, as a tmux layout does: more peers than
+    check threads, each check holding its thread a while. Every one is
+    checked in turn and served; none falls back to a private server.
+    """
+
+    class _Slow(AccessChecks):
+        __slots__ = ()
+
+        def before_hello(self, pid: int) -> NotAllowedReason | None:
+            time.sleep(0.05)
+            return None
+
+        def for_intent(self, pid: int, intent: HelloIntent) -> NotAllowedReason | None:
+            time.sleep(0.05)
+            return None
+
+    host = EchoHost()
+    access = _Slow(server_pid=_exited_pid(), cli=FileId.of(this_program()))
+    listener = SharedListenerServer(
+        host,
+        in_process_setup,
+        self_check_interval_s=60,
+        sessions=no_sessions,
+        peer_checks=SharedPeerChecks(access),
+    )
+    serving = asyncio.create_task(listener.serve())
+    path = in_process_setup.endpoint.socket
+    try:
+        answers = await asyncio.gather(*(_ask(path, {"n": n}) for n in range(16)))
+
+        assert sorted(answer["echo"]["n"] for answer in answers if answer) == list(
+            range(16)
+        )
+    finally:
+        listener.stop()
+        await asyncio.wait_for(serving, 10)
+
+
+@pytest.mark.asyncio
 async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
     in_process_setup: SharedServerSetup,
 ) -> None:
-    """A check that does not end within the hello timeout refuses its peer;
-    while it holds every check thread, the next peer is refused at once.
-    Once its read ends, peers are checked again.
+    """A check that does not end within the hello timeout refuses its peer
+    with its own reason; while it holds every check thread, the next peer
+    waits for one, then is refused as ``overloaded``, which says nothing
+    about who it is. Once the read ends, peers are checked again.
     """
     release = threading.Event()
 
@@ -860,7 +910,7 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
         in_process_setup,
         self_check_interval_s=60,
         sessions=no_sessions,
-        peer_checks=SharedPeerChecks(access, CheckThreads(limit=1)),
+        peer_checks=SharedPeerChecks(access, CheckThreads(limit=1, wait_s=0.1)),
         hello_timeout_s=0.5,
     )
     serving = asyncio.create_task(listener.serve())
@@ -868,7 +918,8 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
     try:
         hung = await _hello_answer(path, hello_line(IN_PROCESS_BUILD, "connect"))
         busy = await _hello_answer(path, hello_line(IN_PROCESS_BUILD, "connect"))
-        assert hung == busy == _REFUSED_AS_STARTED_BY_A_SESSION
+        assert hung == _REFUSED_AS_STARTED_BY_A_SESSION
+        assert busy == {"vibeHello": 1, "ok": False, "error": "overloaded"}
         assert host.channel_ids == []
     finally:
         release.set()
@@ -880,6 +931,25 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
     assert await _ask(path, {"n": 1}) == {"channel": "1", "echo": {"n": 1}}
     listener.stop()
     await asyncio.wait_for(serving, 10)
+
+
+def test_checks_that_wait_past_the_hello_timeout_are_rejected(
+    in_process_setup: SharedServerSetup,
+) -> None:
+    """A peer that waited that long would be refused with the check's own
+    reason rather than ``overloaded``.
+    """
+    access = AccessChecks(server_pid=_exited_pid(), cli=FileId.of(this_program()))
+
+    with pytest.raises(ValueError, match="not less than the 0.5s hello timeout"):
+        SharedListenerServer(
+            EchoHost(),
+            in_process_setup,
+            self_check_interval_s=60,
+            sessions=no_sessions,
+            peer_checks=SharedPeerChecks(access, CheckThreads(wait_s=0.5)),
+            hello_timeout_s=0.5,
+        )
 
 
 def _exited_pid() -> int:
@@ -1273,6 +1343,140 @@ async def test_a_client_silent_at_the_idle_exit_lets_it_stop_after_the_hello_tim
 
 
 @pytest.mark.asyncio
+async def test_a_connect_still_in_its_checks_at_the_idle_exit_keeps_it_up(
+    in_process_setup: SharedServerSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each access check may take up to a hello timeout, a check thread's
+    wait included: a ``connect`` queued at the idle exit whose two checks
+    together take longer than one hello timeout is still answered ``ok``
+    and served, not dropped as the server stops.
+    """
+
+    class _Slow(AccessChecks):
+        __slots__ = ()
+
+        def before_hello(self, pid: int) -> NotAllowedReason | None:
+            time.sleep(0.6)
+            return None
+
+        def for_intent(self, pid: int, intent: HelloIntent) -> NotAllowedReason | None:
+            time.sleep(0.6)
+            return None
+
+    access = _Slow(server_pid=_exited_pid(), cli=FileId.of(this_program()))
+    listener = SharedListenerServer(
+        EchoHost(),
+        in_process_setup,
+        self_check_interval_s=60,
+        linger_s=0,
+        sessions=no_sessions,
+        peer_checks=SharedPeerChecks(access, CheckThreads(wait_s=0.1)),
+        hello_timeout_s=1.0,
+    )
+    queued = _queue_a_client_at_each_exit(listener, in_process_setup, monkeypatch)
+    serving = asyncio.create_task(listener.serve())
+    while not queued:
+        await asyncio.sleep(0.01)
+    reader, writer = await asyncio.open_unix_connection(sock=queued[0])
+    try:
+        await _say_hello(reader, writer)
+        writer.write(b'{"n": 1}\n')
+        await writer.drain()
+        answer = json.loads(await asyncio.wait_for(reader.readline(), 10))
+
+        assert answer == {"channel": "1", "echo": {"n": 1}}
+        assert not serving.done()
+        await _bound_again(in_process_setup)
+    finally:
+        writer.close()
+
+    # Its leaving starts a second linger; that exit's client says nothing.
+    await asyncio.wait_for(serving, 20)
+    for client in queued:
+        client.close()
+    assert listener.exit_reason == "idle"
+    assert listener.peak_clients == 1
+
+
+class _Allowed(AccessChecks):
+    __slots__ = ()
+
+    def before_hello(self, pid: int) -> NotAllowedReason | None:
+        return None
+
+    def for_intent(self, pid: int, intent: HelloIntent) -> NotAllowedReason | None:
+        return None
+
+
+class _WatchedThreads(CheckThreads):
+    """Check threads that note when each check asks for one."""
+
+    def __init__(self, limit: int, *, wait_s: float) -> None:
+        super().__init__(limit, wait_s=wait_s)
+        self.asked: list[float] = []
+
+    async def run[T](self, read: Callable[[], T]) -> T:
+        self.asked.append(time.monotonic())
+        return await super().run(read)
+
+
+@pytest.mark.asyncio
+async def test_a_connect_waiting_for_a_check_thread_at_the_idle_exit_keeps_it_up(
+    in_process_setup: SharedServerSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``connect`` queued at the idle exit whose first check waits for a
+    check thread almost as long as a check may wait for one is still answered
+    ``ok`` and served, not dropped as the server stops.
+    """
+    hello_timeout_s = 2.0
+    threads = _WatchedThreads(1, wait_s=check_wait_s(hello_timeout_s))
+    access = _Allowed(server_pid=_exited_pid(), cli=FileId.of(this_program()))
+    listener = SharedListenerServer(
+        EchoHost(),
+        in_process_setup,
+        self_check_interval_s=60,
+        linger_s=0,
+        sessions=no_sessions,
+        peer_checks=SharedPeerChecks(access, threads),
+        hello_timeout_s=hello_timeout_s,
+    )
+    queued = _queue_a_client_at_each_exit(listener, in_process_setup, monkeypatch)
+    # Holds the only check thread until the queued connect has waited for it
+    # most of the time a check may wait.
+    released = threading.Event()
+    holder = asyncio.create_task(threads.run(released.wait))
+    serving = asyncio.create_task(listener.serve())
+    try:
+        while len(threads.asked) < 2:
+            assert not serving.done()
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.75 * threads.wait_s)
+        released.set()
+        reader, writer = await asyncio.open_unix_connection(sock=queued[0])
+        try:
+            await _say_hello(reader, writer)
+            writer.write(b'{"n": 1}\n')
+            await writer.drain()
+            answer = json.loads(await asyncio.wait_for(reader.readline(), 10))
+
+            assert answer == {"channel": "1", "echo": {"n": 1}}
+            assert not serving.done()
+            await _bound_again(in_process_setup)
+        finally:
+            writer.close()
+    finally:
+        released.set()
+        await holder
+
+    # Its leaving starts a second linger; that exit's client says nothing.
+    await asyncio.wait_for(serving, 20)
+    for client in queued:
+        client.close()
+    assert listener.exit_reason == "idle"
+    assert listener.peak_clients == 1
+
+
+@pytest.mark.asyncio
 async def test_a_connect_said_after_the_settle_at_the_idle_exit_keeps_it_up(
     in_process_setup: SharedServerSetup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1449,8 +1653,8 @@ def test_a_turn_on_a_channel_keeps_the_server_up() -> None:
         _TurnRoot(working=False), _TurnRoot(working=True)
     )
 
-    assert not _shared_serving._runs_a_turn(cast(OpenSessions, idle))
-    assert _shared_serving._runs_a_turn(cast(OpenSessions, working))
+    assert not runs_a_turn(cast(OpenSessions, idle))
+    assert runs_a_turn(cast(OpenSessions, working))
 
 
 @pytest.mark.asyncio
@@ -1626,6 +1830,28 @@ def test_the_install_watch_sees_a_replaced_or_removed_record(tmp_path: Path) -> 
 
 def test_the_install_watch_never_fires_for_a_source_checkout() -> None:
     assert not InstallWatch("1.0.0+dev.000000000000", "1.0.0", None).changed()
+
+
+def test_a_new_server_waits_longer_than_an_idle_exit_holds_the_lock() -> None:
+    """Once its endpoint is gone, an idle exit waits for the hellos still under
+    way, then winds down, all the while holding the lock: a server a client
+    starts meanwhile is still waiting for the lock when it is let go, rather
+    than lose an election no other server runs and have its client start
+    another.
+    """
+    greeter = HelloGreeter(
+        build=IN_PROCESS_BUILD,
+        sessions=no_sessions,
+        clients=lambda: 0,
+        stop=lambda: None,
+    )
+    # The hellos, then the wind-down, past whose deadline the process exits.
+    exit_hold_s = (
+        greeter.longest_s + _shared_serving._ACCEPTED_SETTLE_S + TERMINATION_DEADLINE_S
+    )
+
+    # Time to notice the lock is free, on a loaded machine.
+    assert SharedServerTimings().lock_wait_s - exit_hold_s >= 1
 
 
 def test_the_timings_are_read_once_from_the_environment(
