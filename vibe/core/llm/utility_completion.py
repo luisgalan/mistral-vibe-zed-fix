@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 import os
 from urllib.parse import urlsplit
@@ -12,7 +13,11 @@ from vibe.core.config import (
     UtilityFeature,
     VibeConfigSchema,
 )
-from vibe.core.llm.completion import CompletionTransport, complete_once
+from vibe.core.llm.completion import (
+    CompletionTransport,
+    UtilityCompletionBackend,
+    complete_once,
+)
 from vibe.core.llm.model_probe import MODEL_AVAILABILITY, PROBE_TIMEOUT_SECONDS
 from vibe.core.llm.utility_credentials import UtilityCredentials, holds_credential
 from vibe.core.telemetry.build_metadata import build_request_metadata
@@ -98,6 +103,7 @@ async def ensure_utility_models_probed(
     credentials: UtilityCredentials | None = None,
     http_transport_pool: object | None = None,
     launch_context: LaunchContext | None = None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> None:
     """Learn whether a fast model is served, before routes are derived.
 
@@ -117,6 +123,7 @@ async def ensure_utility_models_probed(
                 credentials=credentials,
                 http_transport_pool=http_transport_pool,
                 launch_context=launch_context,
+                completion_backend=completion_backend,
             )
     except Exception:
         logger.warning(
@@ -134,6 +141,7 @@ async def _ensure_probed(
     credentials: UtilityCredentials | None,
     http_transport_pool: object | None = None,
     launch_context: LaunchContext | None = None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> None:
     if all(config.get_utility_model(feature) for feature in features):
         return
@@ -150,6 +158,7 @@ async def _ensure_probed(
         credentials=credentials,
         http_transport_pool=http_transport_pool,
         launch_context=launch_context,
+        completion_backend=completion_backend,
     )
 
 
@@ -173,6 +182,8 @@ async def run_utility_completion(  # noqa: PLR0913 - one concern per keyword, al
     temperature: float | None = None,
     thinking: ThinkingLevel | None = None,
     http_transport_pool: object | None = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
+    completion_backend: UtilityCompletionBackend | None = None,
 ) -> str | None:
     """Run a single completion for a background nicety.
 
@@ -207,6 +218,8 @@ async def run_utility_completion(  # noqa: PLR0913 - one concern per keyword, al
     - ``thinking`` replaces the model's configured thinking level for this
       request, sent as if the config had written it; pass a level the model
       offers.
+    - ``on_text`` streams the reply: it gets the whole text written so far each
+      time it grows, from the start again after a provider retry.
     """
     call_type = _call_type(feature, call_type)
     model, provider = fixed_model or select_utility_model(
@@ -254,6 +267,8 @@ async def run_utility_completion(  # noqa: PLR0913 - one concern per keyword, al
         credentials=None
         if credentials is None
         else credentials.for_provider(provider.name),
+        on_text=on_text,
+        completion_backend=completion_backend,
     )
     return result.text
 

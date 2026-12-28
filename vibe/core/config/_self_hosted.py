@@ -1,19 +1,27 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from pydantic import HttpUrl, TypeAdapter, ValidationError
 
-from vibe.core.config._defaults import PUBLIC_REGIONAL_MISTRAL_API_HOSTS
+from vibe.core.config._defaults import (
+    DEFAULT_MISTRAL_SERVER_URL,
+    PUBLIC_REGIONAL_MISTRAL_API_HOSTS,
+)
 from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
     from vibe.core.config.vibe_schema import VibeConfigSchema
+    from vibe.core.platform_auth import PlatformCredentialProvider
 
 _MISTRAL_DOMAIN = "mistral.ai"
 _HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
+_PUBLIC_API_HOSTS = frozenset({
+    urlsplit(DEFAULT_MISTRAL_SERVER_URL).netloc,
+    *PUBLIC_REGIONAL_MISTRAL_API_HOSTS,
+})
 
 
 def normalize_origin(value: str) -> str:
@@ -74,6 +82,19 @@ def is_mistral_host(url: str) -> bool:
     return _self_hosted_host(url) is None
 
 
+def is_public_mistral_api(api_base: str) -> bool:
+    """Whether *api_base* is Mistral's public API over HTTPS:
+    ``api.mistral.ai`` or a public regional host. A self-hosted server, a
+    private cloud one, and the server a sign-in moved a session to are not.
+    """
+    try:
+        parts = urlsplit(api_base.strip())
+    except ValueError:
+        return False
+    netloc = parts.netloc.lower().removesuffix(":443")
+    return parts.scheme == "https" and netloc in _PUBLIC_API_HOSTS
+
+
 def _self_hosted_host(api_base: str) -> str | None:
     try:
         host = urlsplit(api_base.strip()).hostname
@@ -85,6 +106,73 @@ def _self_hosted_host(api_base: str) -> str | None:
     if domain == _MISTRAL_DOMAIN or domain.endswith(f".{_MISTRAL_DOMAIN}"):
         return None
     return host
+
+
+def skips_console_account_reads(
+    config: VibeConfigSchema, sign_in_api_base: str | None
+) -> bool:
+    """Whether the console's account, billing and tenant reads are skipped:
+    the connection signed in to an API off ``mistral.ai`` (an on-prem server
+    the sign-in moved the session to), or ``console_base_url`` is
+    self-hosted. Such a server serves none of them, and the console URL may
+    still be ``console.mistral.ai``, which must not get its credential.
+
+    Narrower than ``self_hosted_host``, on purpose: a tenant on Mistral's
+    servers under its own API domain, with no sign-in, and a Connected
+    Private Cloud sign-in (``api.<tenant>.dc.mistral.ai``) both keep reading
+    their plan from ``console.mistral.ai``. ``self_hosted_host`` instead
+    decides what is sent to Mistral's own services (experiments, crash
+    reports), and ``self_hosted_console`` which console a browser sign-in
+    uses.
+
+    A console off ``mistral.ai`` on a provider with
+    ``browser_auth_allow_origin_rewrite`` keeps its reads: that setting,
+    computed at sign-in when the browser console's origin differs from its
+    API's, is taken as a split-horizon proxy (such as SAP Cloud Connector) in
+    front of Mistral's console, by product decision. It does not prove whose
+    console is behind it, so a self-hosted console on another host than its
+    API keeps its old, unanswered reads. A sign-in to a server off
+    ``mistral.ai`` still skips them.
+    """
+    if sign_in_api_base is not None and not is_mistral_host(sign_in_api_base):
+        return True
+    provider = config.get_mistral_provider()
+    if provider is not None and provider.browser_auth_allow_origin_rewrite:
+        return False
+    return self_hosted_console(config.console_base_url) is not None
+
+
+class SignInApi(Protocol):
+    """The API a sign-in's token is for."""
+
+    @property
+    def api_base(self) -> str: ...
+
+
+@runtime_checkable
+class SignedInCredential(Protocol):
+    """A credential that knows the server its sign-in belongs to, as a
+    Desktop connection's does. ``vibe.app_server``'s ``SignedInServer``
+    narrows it to its full endpoints; this is the one definition.
+    """
+
+    def sign_in_endpoints(self) -> SignInApi | None: ...
+
+
+def skips_console_reads(
+    config: VibeConfigSchema, credential: PlatformCredentialProvider | None
+) -> bool:
+    """``skips_console_account_reads`` for the server ``credential`` signed
+    in to, if it names one: the credential the console would be read with.
+    """
+    endpoints = (
+        credential.sign_in_endpoints()
+        if isinstance(credential, SignedInCredential)
+        else None
+    )
+    return skips_console_account_reads(
+        config, endpoints.api_base if endpoints is not None else None
+    )
 
 
 def experiments_allowed(config: VibeConfigSchema) -> bool:

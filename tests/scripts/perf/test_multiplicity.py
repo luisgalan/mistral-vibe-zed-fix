@@ -117,14 +117,19 @@ def test_a_per_session_class_must_match_the_number_of_sessions() -> None:
     assert "UnifiedSessionContext has 1 live instance(s), expected 3" in problem
 
 
-def test_each_subagent_adds_one_history_projection_and_nothing_else() -> None:
+def test_each_subagent_adds_at_most_one_history_projection() -> None:
     report = _report(subagents=2)
     counts = report["scenarios"]["empty"]["snapshots"]["3_sessions"]["class_counts"]
     counts["ApiHistoryProjection"] = 3
+    assert multiplicity.check_report(report) == []
 
-    [problem] = multiplicity.check_report(report)
+    counts["ApiHistoryProjection"] = 10
+    [too_many] = multiplicity.check_report(report)
+    assert "ApiHistoryProjection has 10 live instance(s), expected 3..9" in too_many
 
-    assert "ApiHistoryProjection has 3 live instance(s), expected 9" in problem
+    counts["ApiHistoryProjection"] = 2
+    [too_few] = multiplicity.check_report(report)
+    assert "ApiHistoryProjection has 2 live instance(s), expected 3..9" in too_few
 
 
 def test_a_closed_session_must_not_keep_its_state() -> None:
@@ -282,6 +287,27 @@ def test_a_missing_singleton_says_it_was_not_found_rather_than_duplicated() -> N
     )
 
 
+def test_target_mcp_stdio_pool_is_optional_but_still_capped_at_one() -> None:
+    target = _report("target")
+    counts = target["scenarios"]["empty"]["snapshots"]["3_sessions"]["class_counts"]
+    del counts["MCPStdioPool"]
+    assert multiplicity.check_report(target) == []
+
+    counts["MCPStdioPool"] = 2
+    [problem] = multiplicity.check_report(target)
+    assert problem == (
+        "[target/empty/3_sessions]: MCPStdioPool has 2 live instance(s), "
+        f"expected 0..1 ({multiplicity.LAZY_SINGLETONS['MCPStdioPool']})"
+    )
+
+    local = _report("local")
+    del local["scenarios"]["empty"]["snapshots"]["3_sessions"]["class_counts"][
+        "MCPStdioPool"
+    ]
+    [local_problem] = multiplicity.check_report(local)
+    assert "MCPStdioPool has 0 live instance(s), expected 1" in local_problem
+
+
 def test_a_local_runtime_with_sessions_open_has_a_local_host() -> None:
     report = _report()
     del report["scenarios"]["empty"]["snapshots"]["3_sessions"]["class_counts"][
@@ -395,3 +421,38 @@ def test_a_dropped_connection_does_not_leave_a_request_in_flight() -> None:
             await model.close()
 
     assert asyncio.run(scenario()) == 0
+
+
+def test_the_resident_budget_fails_once_the_cap_stops_releasing() -> None:
+    budgets = {
+        "why": {"resident_sessions_after_release": "the cap releases"},
+        "runtimes": {
+            "local": {
+                "resident": {
+                    "counts": [4],
+                    "resident_cap": 2,
+                    "resident_sessions": 4,
+                    "resident_sessions_after_release": 2,
+                }
+            }
+        },
+    }
+
+    def report(after_release: int) -> dict[str, Any]:
+        return {
+            "runtime": "local",
+            "scenarios": {
+                "resident": {
+                    "status": "ok",
+                    "counts": [4],
+                    "resident_cap": 2,
+                    "resident_sessions": 4,
+                    "summary": {"resident_sessions_after_release": after_release},
+                }
+            },
+        }
+
+    assert shared_budget.check(report(2), budgets) == []
+    assert shared_budget.check(report(4), budgets) == [
+        "[local/resident] resident_sessions_after_release: 4, budget 2 (the cap releases)"
+    ]

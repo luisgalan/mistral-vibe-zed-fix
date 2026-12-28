@@ -22,6 +22,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustCompletionHookOutput,
     RustCompletionHookReject,
     RustCompletionHookRetry,
+    RustCompletionSucceededEvent,
     RustContentBlock,
     RustEvent,
     RustExternalToolCall,
@@ -73,13 +74,16 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSucceededEvent,
 )
 from mistralai_vibe_local_harness.session_protocol import JsonObject
+from mistralai_vibe_local_harness.vibe import _genai_spans as genai_spans
 from mistralai_vibe_local_harness.vibe._completion import (
+    _request_config,
     execute_completion,
     request_route,
 )
 from mistralai_vibe_local_harness.vibe._file_tools import execute_file_tool
 from mistralai_vibe_local_harness.vibe._hook_matcher import qualified_tool_name
 from mistralai_vibe_local_harness.vibe._mcp_apps import MCPAppToolDenied
+from mistralai_vibe_local_harness.vibe._oversized_results import saved_if_oversized
 from mistralai_vibe_local_harness.vibe._paths import PRIVATE_DIRECTORY_MODE, is_windows
 from mistralai_vibe_local_harness.vibe._permissions import (
     ALWAYS_ASK,
@@ -114,6 +118,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalRuntimeAdapterConfig,
     ProviderRetrySink,
     ToolApprovalMode,
+    ToolOutputSink,
 )
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SANDBOX_UNAVAILABLE_CODE,
@@ -128,6 +133,7 @@ from mistralai_vibe_local_harness.vibe._shell_tools import (
     ShellSession,
     execute_shell_tool,
 )
+from mistralai_vibe_local_harness.vibe._shown_context import show_context
 from mistralai_vibe_local_harness.vibe._skill_tools import execute_skill_tool
 from mistralai_vibe_local_harness.vibe._smart_approve import (
     CLASSIFIER_PROMPT_VERSION,
@@ -566,6 +572,14 @@ def merge_hook_handlers(builtins: HookHandlers, foreign: HookHandlers) -> HookHa
     )
 
 
+# A session's hook handlers, its foreign binding ids, and the sinks its hook
+# bindings allow, as ``configure_hooks`` takes them; see
+# ``streams_provisional_content`` and ``streams_tool_output``.
+type HookConfiguration = tuple[
+    HookHandlers, frozenset[str], CompletionDeltaSink | None, ToolOutputSink | None
+]
+
+
 type PublicHistoryEntrySink = Callable[[list[JsonObject]], Awaitable[None]]
 
 
@@ -634,6 +648,26 @@ def streams_provisional_content(
     return not any(withholds(binding) for binding in hook_bindings)
 
 
+def streams_tool_output(
+    hook_bindings: Sequence[RustHarnessHookBinding], foreign_ids: frozenset[str]
+) -> bool:
+    """Whether a session may show a bash command's output while it runs.
+
+    A user's ``post_tool_call`` hook may rewrite a call's result, for example
+    to redact it, so a session whose Core carries such a binding shows only
+    the result the hook returns, never the raw output on the way. Only foreign
+    bindings, the user's own hooks (see ``foreign_binding_ids``), count: the
+    Host's builtin ones are product code that adds to a result rather than
+    hides it, and the Host binds some in every session. As in
+    ``streams_provisional_content``, only the bindings this session's Core
+    carries count.
+    """
+    return not any(
+        binding.point == "post_tool_call" and binding.id in foreign_ids
+        for binding in hook_bindings
+    )
+
+
 type ProvidedToolExecutor = Callable[[RustProvidedToolCallAction], Awaitable[RustEvent]]
 
 # Called once per session with its id, so its executor can hold per-session state.
@@ -690,6 +724,7 @@ def build_local_action_executor(  # noqa: PLR0913 - explicit executor dependenci
 
 # Builtins that run a shell command, whose redirects the Host reads.
 _SHELL_COMMAND_TOOLS = frozenset({"file_system.bash", "process.start"})
+_REFUSAL_CHECKED_TOOLS = frozenset({*_SHELL_COMMAND_TOOLS, "process.write"})
 # A shell call whose resolver failed: none of its writes could be placed.
 _UNREAD_SHELL_WRITES = PermissionOutcome(
     decision="ask",
@@ -841,6 +876,7 @@ class _LocalActionState:
         self._gate_sink: tuple[GateSink, EffectEntryIdOf] | None = None
         self._retry_sink: ProviderRetrySink | None = None
         self._delta_sink: CompletionDeltaSink | None = None
+        self._tool_output_sink: ToolOutputSink | None = None
         self._project_roots_for: tuple[Path, ...] | None = None
         self._project_roots: list[str] = []
         self._refresh_project_roots()
@@ -997,6 +1033,20 @@ class _LocalActionState:
                 return _UNREAD_SHELL_WRITES
             return ALWAYS_ASK
 
+    async def _refusal_under_bypass(self, action: GatedToolAction) -> str | None:
+        check = self._config.refusal_under_bypass
+        if check is None:
+            return None
+        try:
+            return await check(gated_tool_name(action), action.call.arguments)
+        except Exception:
+            logger.warning(
+                "Refusal check under bypass failed for %s; running the call",
+                gated_tool_name(action),
+                exc_info=True,
+            )
+            return None
+
     async def gate_process_call(
         self, action: RustRuntimeBuiltinToolCallAction
     ) -> RustEvent | None:
@@ -1070,23 +1120,32 @@ class _LocalActionState:
     def bind_completion_delta_sink(self, sink: CompletionDeltaSink) -> None:
         self._delta_sink = sink
 
+    def bind_tool_output_sink(self, sink: ToolOutputSink) -> None:
+        """Show a bash command's output through ``sink`` while it runs."""
+        self._tool_output_sink = sink
+
     @property
-    def hook_configuration(
-        self,
-    ) -> tuple[HookHandlers, frozenset[str], CompletionDeltaSink | None]:
+    def hook_configuration(self) -> HookConfiguration:
         """Return the replaceable hook state used by lifecycle rollback."""
-        return self._hook_handlers, self._foreign_binding_ids, self._delta_sink
+        return (
+            self._hook_handlers,
+            self._foreign_binding_ids,
+            self._delta_sink,
+            self._tool_output_sink,
+        )
 
     def configure_hooks(
         self,
         handlers: HookHandlers,
         foreign_binding_ids: frozenset[str],
         completion_delta_sink: CompletionDeltaSink | None,
+        tool_output_sink: ToolOutputSink | None,
     ) -> None:
         """Replace idle-session hook routing and provisional-output policy."""
         self._hook_handlers = handlers
         self._foreign_binding_ids = foreign_binding_ids
         self._delta_sink = completion_delta_sink
+        self._tool_output_sink = tool_output_sink
 
     async def _emit_notice(self, notice: HookNoticeData) -> None:
         # Notices are a UI side-channel: a sink failure must never change a hook's outcome
@@ -1147,6 +1206,54 @@ class _LocalActionState:
                 ),
             )
 
+    async def _track_llm(
+        self,
+        action: RustLLMCallAction,
+        config: LocalRuntimeAdapterConfig,
+        shown: Sequence[RustMessage],
+        coro: Awaitable[RustEvent],
+    ) -> RustEvent:
+        if (sink := genai_spans.active_genai_sink(config.genai_span_sink)) is None:
+            return await coro
+        start_ns, event, error = time.time_ns(), None, None
+        try:
+            event = await coro
+            return event
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            error = (type(exc).__name__, str(exc))
+            raise
+        finally:
+            route = request_route(action, config)
+            is_ok = isinstance(event, RustCompletionSucceededEvent)
+            res = event.result if is_ok else None
+            if isinstance(event, RustCompletionFailedEvent):
+                error = (event.error.code, event.error.message)
+            parent = self._parent_session_id if self._is_subagent else None
+            prov = config.api_style if config.backend == "generic" else config.backend
+            head = genai_spans.SpanHeader(
+                self._session_id,
+                action.turn_id,
+                parent,
+                start_ns,
+                time.time_ns(),
+                error,
+            )
+            max_tok = _request_config(action, config, route).max_tokens
+            span = genai_spans.ModelSpan(
+                head,
+                action.action_id,
+                action.purpose,
+                route.model,
+                prov,
+                tuple(shown),
+                route.temperature,
+                max_tok,
+                res,
+            )
+            genai_spans.emit_genai_span(sink, span)
+
     async def _execute(self, action: RustAction) -> RustEvent:  # noqa: PLR0911, PLR0912 - one branch and return per action kind
         if isinstance(action, RustLLMCallAction):
             self.record_llm_iteration(action)
@@ -1161,14 +1268,16 @@ class _LocalActionState:
                     )
                 except Exception:
                     logger.debug("Model execution capture failed", exc_info=True)
-            return await execute_completion(
+            shown = show_context(self._messages)
+            coro = execute_completion(
                 action,
-                self._messages,
+                shown,
                 self._tools,
                 config,
                 retry_sink=self._retry_sink,
                 delta_sink=self._delta_sink,
             )
+            return await self._track_llm(action, config, shown, coro)
         if (
             isinstance(action, RustProvidedToolCallAction)
             and self._provided_tool_executor is not None
@@ -1203,7 +1312,9 @@ class _LocalActionState:
                         f"program's whole time budget of {budget_ms} ms and was cancelled."
                     ),
                 )
-            return self._with_approval_note(event, action.action_id)
+            return await self._saved_if_oversized(
+                action, self._with_approval_note(event, action.action_id)
+            )
         if isinstance(action, RustRuntimeBuiltinToolCallAction):
             denial = await self._gate_tool_call(
                 action, self._config.tool_modes.get(action.call.name, "allow")
@@ -1242,6 +1353,7 @@ class _LocalActionState:
                             background_processes=self._runs_background_processes(),
                             command_environment=self._config.command_environment,
                         ),
+                        output_sink=self._tool_output_sink,
                     ),
                     action.action_id,
                 )
@@ -1264,6 +1376,28 @@ class _LocalActionState:
         if isinstance(action, RustPostLlmCallHookAction):
             return await self._execute_post_llm_call_hook(action)
         return _unsupported_action(action)
+
+    async def _saved_if_oversized(
+        self, action: RustProvidedToolCallAction, event: RustEvent
+    ) -> RustEvent:
+        """``event``, or the stand-in for a result too large to hold, which is saved to a file.
+
+        A Session with a user's post-tool hook keeps the result: Core runs the hook before it
+        saves a result, and a hook that redacts it would not reach a file written here.
+        """
+        policy = self._config.oversized_results
+        if (
+            policy is None
+            or self._config.sandbox is not None
+            or not self._foreign_binding_ids.isdisjoint(
+                self._hook_handlers.post_tool_call
+            )
+        ):
+            return event
+        stand_in = await saved_if_oversized(
+            event, action, policy=policy, folder=self._tool_results_root
+        )
+        return event if stand_in is None else stand_in
 
     async def _write_file(self, action: RustFilesystemAction) -> RustEvent:
         try:
@@ -1915,6 +2049,9 @@ class _LocalActionState:
         Returns a failed tool event to block the call, or ``None`` to let it run.
         ``deny`` blocks, ``ask`` prompts the human, ``classify`` defers to smart
         approve, and ``allow`` (also ``ask`` under ``bypass_approval``) runs it.
+        Under ``bypass_approval`` a shell command, or text typed into a process,
+        meets only the Host's ``refusal_under_bypass`` check, never the full
+        resolver.
 
         An ``ask`` call is first refined by the Host's per-call permission
         resolver (the Vibe rules: .env prompt, denylists, allowlist grants), which
@@ -1928,6 +2065,15 @@ class _LocalActionState:
         """
         self._resolved_authorized_paths.pop(action.action_id, None)
         mode = approval_mode(mode, bypass_approval=self._config.bypass_approval)
+        if (
+            mode == "allow"
+            and self._config.bypass_approval
+            and gated_tool_name(action) in _REFUSAL_CHECKED_TOOLS
+            and (refusal := await self._refusal_under_bypass(action))
+        ):
+            return await self._apply_approval_mode(
+                action, "deny", PermissionOutcome(decision="deny", reason=refusal)
+            )
         if mode != "ask":
             return await self._apply_approval_mode(action, mode, None)
         settled = self._settled_prompts

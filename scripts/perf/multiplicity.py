@@ -42,10 +42,10 @@ TARGET_ONLY: dict[str, str] = {
     "TargetSessionStore": "the target session store is built per channel or session",
     "LocalSessionManager": "the target session manager is built per channel or session",
 }
-TARGET_OPTIONAL = ("PluginPackageStore", "SharedReadStores")
+TARGET_OPTIONAL = ("PluginPackageStore", "MCPStdioPool", "SharedReadStores")
 LOCAL_HOST = "UnifiedHarnessSessionBackendHost"
-PER_SESSION = ("UnifiedSessionContext", "SessionApiFeed")
-PER_AGENT = ("ApiHistoryProjection",)
+PER_SESSION = shared.PER_SESSION
+PER_AGENT = shared.PER_AGENT
 LEAKABLE = (*PER_SESSION, *PER_AGENT, LOCAL_HOST, "LocalSessionRecord")
 
 
@@ -102,7 +102,10 @@ def expectations(
         Expectation(cls, sessions, sessions, "one per session") for cls in PER_SESSION
     ]
     agents = sessions * (1 + subagents)
-    wanted += [Expectation(cls, agents, agents, "one per agent") for cls in PER_AGENT]
+    wanted += [
+        Expectation(cls, sessions, agents, "one per root plus at most one per subagent")
+        for cls in PER_AGENT
+    ]
     return wanted
 
 

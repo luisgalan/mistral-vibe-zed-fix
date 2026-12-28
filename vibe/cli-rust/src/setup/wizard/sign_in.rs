@@ -4,15 +4,27 @@ use std::time::Duration;
 
 use crate::clock::UiInstant;
 
-use crate::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
+use crate::setup::auth::sign_in_flow::{OidcFallbackReason, SignInEvent, SignInStatus};
 
-use super::Action;
+use super::{Action, OnboardingState, Screen};
 
 /// How long "Sign-in complete" shows before the wizard moves on.
 pub const SUCCESS_DWELL: Duration = Duration::from_secs(2);
 
+/// Fold one sign-in event into the wizard only while it is still on `Screen::BrowserSignIn`.
+pub fn apply_wizard_sign_in_event(wizard: &mut OnboardingState, event: SignInEvent) -> bool {
+    if wizard.screen != Screen::BrowserSignIn {
+        return false;
+    }
+    apply_sign_in_event(&mut wizard.browser_sign_in, event);
+    true
+}
+
 /// Fold one browser sign-in event into the wizard state.
 pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
+    if state.completed || state.finished.is_some() {
+        return;
+    }
     match event {
         SignInEvent::Started { sign_in_url } => {
             state.sign_in_url = Some(sign_in_url);
@@ -33,6 +45,7 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
             verification_uri,
             verification_uri_complete,
             user_code,
+            fallback_reason,
         } => {
             let copy_url = verification_uri_complete
                 .clone()
@@ -43,6 +56,7 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
                 verification_uri,
                 verification_uri_complete,
                 user_code,
+                fallback_reason,
             });
             state.show_url_help = true;
             state.reveal_sign_in_url = false;
@@ -65,8 +79,10 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
         },
         SignInEvent::Completed { api_key } => state.finish(Action::SubmitApiKey(api_key)),
         SignInEvent::OidcCompleted {
-            cli_auth_mechanism, ..
-        } => state.finish(Action::CompleteOidc(cli_auth_mechanism)),
+            cli_auth_mechanism,
+            storage_notice,
+            ..
+        } => state.finish(Action::CompleteOidc(cli_auth_mechanism, storage_notice)),
         SignInEvent::OidcTenantSelectionRequired { .. }
         | SignInEvent::OidcTenantSelectionFailed { .. } => {}
         SignInEvent::Failed { message, .. } => {
@@ -94,6 +110,7 @@ pub struct DeviceCodeInfo {
     pub verification_uri: String,
     pub verification_uri_complete: Option<String>,
     pub user_code: String,
+    pub fallback_reason: Option<OidcFallbackReason>,
 }
 
 /// Browser sign-in view state.
@@ -112,6 +129,8 @@ pub struct BrowserSignInState {
     /// When the sign-in URL landed; the copy help appears 4s later unless the
     /// copy key set `show_url_help` already.
     pub sign_in_started_at: Option<UiInstant>,
+    /// Whether a terminal completion already landed for this attempt (persists past the dwell).
+    pub completed: bool,
     /// The completed sign-in's action and the UI time it runs at, once the success dwell ends.
     pub finished: Option<(UiInstant, Action)>,
 }
@@ -136,6 +155,7 @@ impl BrowserSignInState {
 
     fn finish(&mut self, action: Action) {
         self.mark_complete();
+        self.completed = true;
         self.finished = Some((crate::clock::now() + SUCCESS_DWELL, action));
     }
 
@@ -165,6 +185,7 @@ impl Default for BrowserSignInState {
             show_url_help: false,
             reveal_sign_in_url: false,
             sign_in_started_at: None,
+            completed: false,
             finished: None,
         }
     }

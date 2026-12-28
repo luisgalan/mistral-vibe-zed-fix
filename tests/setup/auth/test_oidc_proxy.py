@@ -59,7 +59,15 @@ class _MemoryStore(OidcCredentialStore):
     def _save(self, tokens: OidcTokens) -> None:
         self.raw = tokens.model_dump_json()
 
-    def _clear(self, *, leftovers: bool = True, keep_sealed: bool = False) -> None:
+    def _clear(
+        self,
+        *,
+        leftovers: bool = True,
+        keep_sealed: bool = False,
+        keep_keyring: bool = False,
+        keep_overflow: bool = False,
+        keep_file_primary: bool = False,
+    ) -> None:
         self.raw = None
 
 
@@ -223,7 +231,6 @@ def _clean_proxy_and_oidc_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)

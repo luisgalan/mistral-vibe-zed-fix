@@ -68,6 +68,7 @@ from vibe.app_server._effect_models import (
     effect_input_json as effect_input_json,
 )
 from vibe.app_server._model import ProtocolModel
+from vibe.app_server._session_capabilities import SessionCapabilities
 from vibe.app_server._vibe_annotations import USER_DISPLAY_CONTENT
 from vibe.config_values import ThinkingLevel
 from vibe.permissions import PathGrantScope, RequiredPermission
@@ -122,6 +123,16 @@ class AccountApiKeyView(ProtocolModel):
     access_scope: str | None = None
 
 
+class AccountBudgetWindowView(ProtocolModel):
+    """A shorter window inside the month: the week."""
+
+    # Billing's name for it: "week".
+    name: str
+    usage_percentage: float
+    # None while the window starts with the user's next request.
+    resets_at: str | None = None
+
+
 class AccountBudgetView(ProtocolModel):
     """The monthly Vibe Code allowance, from ``/v1/billing/budget``."""
 
@@ -129,6 +140,17 @@ class AccountBudgetView(ProtocolModel):
     reset_at: str | None = None
     # Usage past 100% is billed instead of paused.
     payg_enabled: bool = False
+    # The week, when Billing has one; empty from a Billing without budget windows.
+    windows: list[AccountBudgetWindowView] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+
+
+class OidcRecoveryKind(StrEnum):
+    """Server-owned 401 -> OIDC sign-in recovery reason (ADR 0002 / ADR 0014)."""
+
+    STORED_API_KEY = auto()
+    EXPIRED_SIGN_IN = auto()
 
 
 class AccountView(ProtocolModel):
@@ -140,6 +162,12 @@ class AccountView(ProtocolModel):
     budget: AccountBudgetView | None = None
     offer_oidc_migration: bool = Field(
         default=False, exclude_if=lambda value: not value
+    )
+    oidc_migration_mode: Literal["soft", "forced"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    oidc_recovery: OidcRecoveryKind | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
     organization_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -346,6 +374,9 @@ class ApprovalDecisionType(StrEnum):
 class ApprovalDecision(ProtocolModel):
     type: ApprovalDecisionType
     path_scope: PathGrantScope | None = None
+    allow_outside_default_scope: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class ApprovalGate(StrEnum):
@@ -405,6 +436,12 @@ class ApprovalCallbackDetail(ProtocolModel):
     # What each remembering answer offered would cover.
     grant_scopes: dict[ApprovalDecisionType, list[GrantScope]] = Field(
         default_factory=dict
+    )
+    resolved_path: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    outside_default_scope: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
 
@@ -495,19 +532,32 @@ class TurnErrorCode(StrEnum):
     INVALID_MODEL = auto()
     INVALID_API_KEY = auto()
     INTERNAL_ERROR = auto()
-    # The provider refused the request because the account has no credit left.
+    # Billing refused the request (HTTP 402): included usage used up, a spending limit, or no credit left.
     USAGE_LIMIT = auto()
     # A price budget is set, but a model the run uses has no price.
     PRICING_UNAVAILABLE = auto()
     # The sign-in could not be checked, as while the computer sleeps, so no
     # request was sent. The same request may pass once it can be.
     CREDENTIAL_UNAVAILABLE = auto()
+    # The active Mistral account sign-in (CLI OIDC) expired or was revoked.
+    SIGN_IN_EXPIRED = auto()
 
 
 class PublicError(ProtocolModel):
     message: str
     code: str | None = None
     details: JsonValue = None
+    # Server-owned 401 -> OIDC recovery eligibility (ADR 0002 / ADR 0014);
+    # omitted when not applicable.
+    oidc_recovery: OidcRecoveryKind | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def http_status(self) -> int | None:
+        """Extract an HTTP status code from ``details["httpStatus"]``, if present."""
+        details = self.details if isinstance(self.details, dict) else {}
+        value = details.get("httpStatus")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 class TokenUsage(ProtocolModel):
@@ -1137,8 +1187,9 @@ class GoalNoticeDetail(ProtocolModel):
     tokens_used: int = 0
     token_budget: int | None = None
     time_used_seconds: int = 0
-    # The turn error that stopped the goal, bounded, on ``blocked`` by a
-    # failed turn.
+    # On ``blocked``: why the goal was blocked and what to do next, bounded;
+    # the failed turn's error for ``turn_failed``. Clients show a blocked
+    # notice's reason only when this is set.
     error: str | None = None
     # The turn whose tool call set the goal, on a ``set`` the model made. The
     # notice entry itself stays without a turn, placed by its time; the user's
@@ -1379,6 +1430,13 @@ class PublicSession(ProtocolModel):
     # Set when the session can be read and forked here but takes no turn;
     # omitted otherwise so old clients and old servers keep working (ADR 0014).
     read_only_reason: ReadOnlyReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # What the session supports, whichever runtime runs it. Carried by the
+    # states a session is opened or read with, not by listing rows; omitted
+    # otherwise so old clients and old servers keep working (ADR 0014): a client
+    # without it gates nothing and lets the server refuse.
+    capabilities: SessionCapabilities | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

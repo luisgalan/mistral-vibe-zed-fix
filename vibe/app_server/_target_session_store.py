@@ -15,14 +15,22 @@ so ``TargetRuntimeHost`` imports it lazily.
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from contextlib import (
+    AsyncExitStack,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
+import os
 from pathlib import Path
 import shutil
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, cast
+from urllib.parse import unquote
 
 from mistralai.vibe.harness import sandbox_helpers
 from mistralai.vibe.harness.app_server.session import (
@@ -38,6 +46,7 @@ from mistralai.vibe.harness.app_server.session import (
 from mistralai.vibe.harness.app_server.session.local import (
     LocalManagerAttachment,
     LocalSessionClosedError,
+    LocalSessionProcedureError,
     LocalSessionTransport,
 )
 from mistralai.vibe.harness.app_server.session.local_manager import (
@@ -62,6 +71,8 @@ from mistralai.vibe.harness.app_server.session.models import (
     CancelledTermination,
     ListPageRequest,
     MaterializedSkillDefinition,
+    McpHostSourceConfiguration,
+    McpHttpSourceConfiguration,
     NoticeEvent as TargetNoticeEvent,
     Page,
     PageRequest,
@@ -80,15 +91,25 @@ from mistralai.vibe.harness.app_server.session.models.history import (
 from mistralai.vibe.harness.app_server.session.transport import SessionTurnConflictError
 from mistralai.vibe.harness.core import protocol as core_protocol
 from mistralai.vibe.harness.runtime import capabilities as caps
+from mistralai.vibe.harness.runtime.agents.child_operations.state import (
+    has_pending_child_operations,
+)
 from mistralai.vibe.harness.runtime.agents.control_plane import (
     SESSION_UNREADABLE,
     SessionControlPlaneError,
+)
+from mistralai.vibe.harness.runtime.agents.models import (
+    FailedChild,
+    IdleChild,
+    ProvisioningChild,
+    RunningChild,
 )
 from mistralai.vibe.harness.runtime.capabilities import (
     CallbackRegistration,
     CapabilityBindingReference,
     CapabilityRegistration,
     CapabilityRegistrationRegistry,
+    CapabilitySourceNotFoundError,
 )
 from mistralai.vibe.harness.runtime.capabilities.plugins.mcp import (
     McpCapabilityHost,
@@ -111,7 +132,12 @@ from mistralai.vibe.harness.runtime.capabilities.skills import (
 )
 from mistralai.vibe.harness.runtime.completion import credentials as target_credentials
 from mistralai.vibe.harness.runtime.completion.budget import CompletionBudgetStop
-from mistralai.vibe.harness.runtime.completion.config import parse_completion_config
+from mistralai.vibe.harness.runtime.completion.config import (
+    MistralCompletionConfig,
+    VertexAnthropicCompletionConfig,
+    completion_config_type,
+    parse_completion_config,
+)
 from mistralai.vibe.harness.runtime.hosts.local import (
     LOCAL_PROCESS_WAIT_SLICE_MS,
     LocalBackgroundProcessTransport,
@@ -121,7 +147,15 @@ from mistralai.vibe.harness.runtime.observability import fan_out
 from mistralai.vibe.harness.runtime.process_transport import (
     TransportBackgroundProcessGateway,
 )
+from mistralai.vibe.harness.runtime.processes import BackgroundProcessOperationError
 from mistralai.vibe.harness.runtime.session.definition import SessionDefinition
+from mistralai.vibe.harness.runtime.session.processes import BackgroundProcessSupervisor
+from mistralai.vibe.harness.runtime.session.rewind import (
+    RewindRefusedError,
+    plan_rewind,
+)
+from mistralai.vibe.harness.runtime.session.state import RuntimeSessionState
+from mistralai.vibe.harness.runtime.tools.handler import BuiltinToolHandler
 from mistralai.vibe.harness.runtime.tools.models import (
     ToolExecutionResult,
     ToolExecutionResultAdapter,
@@ -131,14 +165,13 @@ from mistralai.vibe.harness.runtime.tools.processes import (
     build_background_process_tool_handlers,
 )
 from mistralai.vibe.harness.runtime.tools.sandbox import (
-    SandboxFilesystemHandler,
+    SandboxToolHandler,
     SandboxToolRequest,
     StopOutcome,
     build_sandbox_tool_handlers,
 )
 from pydantic import JsonValue
 
-from mistralai_vibe_local_harness.protocol import RustTokenUsage
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     MaterializedSkillDefinition as RunningMaterializedSkill,
     NoticeEvent as RunningNoticeEvent,
@@ -154,13 +187,18 @@ from mistralai_vibe_local_harness.vibe import (
 )
 from mistralai_vibe_local_harness.vibe._errors import HarnessSessionNotFoundError
 from mistralai_vibe_local_harness.vibe._session_id import generate_fork_session_id
-from mistralai_vibe_local_harness.vibe._storage import SessionLease
 from mistralai_vibe_local_harness.vibe.plugins import (
     SessionPluginBinder,
     SessionPluginBinding,
     empty_plugin_binding,
 )
 from vibe.app_server import _target_bash_runner
+from vibe.app_server._client_hooks import (
+    CLEARED_POST_TOOL_ERROR,
+    ClientHookErrorPolicy,
+    ClientHookOutcomeSink,
+    parse_client_hook_error_policy,
+)
 from vibe.app_server._execution import log_failure, raise_if_cancelled, run_to_the_end
 from vibe.app_server._harness_errors import raise_session_backend_error
 from vibe.app_server._host_effect_rows import kept_by_fork
@@ -184,27 +222,39 @@ from vibe.app_server._session_api_commands import SessionApiCommands, TargetMode
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_data_store import SessionDataStore
 from vibe.app_server._target_connectors import TargetSessionConnectors
-from vibe.app_server._target_genai_spans import TargetGenAISpans, _Destination
+from vibe.app_server._target_genai_spans import TargetGenAISpans
 from vibe.app_server._target_hooks import (
     TargetHookEnv,
-    make_notice_emitter,
+    persist_hook_notice,
+    resolve_target_hook_callable,
     target_hook_definitions,
-    target_hook_registrations,
 )
 from vibe.app_server._target_mcp import TargetSessionMCP
 from vibe.app_server._target_observations import (
     TargetObservationQueue,
     TargetObservations,
 )
-from vibe.app_server._target_recovery import TargetRecoveryTracker
+from vibe.app_server._target_recovery import (
+    TargetRecoveryTracker,
+    UnreadableChildReason,
+    read_owner,
+    write_owner,
+)
 from vibe.app_server._target_runtime_session import (
     TargetRuntimeSession,
     model_change_refusal,
     read_snapshot,
 )
+from vibe.app_server._target_saved_outputs import (
+    SessionSavedOutputs,
+    saved_outputs_dir,
+    target_large_output_policy,
+)
 from vibe.app_server._target_session_errors import (
     approval_transport,
     fork_refusals,
+    process_control_refusals,
+    raise_rewind_rejected,
     session_refusals,
     target_refusals,
 )
@@ -222,16 +272,29 @@ from vibe.app_server._target_tail_reads import (
     ColdEntries,
     cold_of,
     load_reopen_snapshot,
+    load_reopen_state,
     manager_residency_kwargs,
     retired_error,
 )
 from vibe.app_server._time import now_ms
 from vibe.app_server._tool_bridge import probe_optional_tool_groups
+from vibe.app_server._vertex_credentials import (
+    GOOGLE_TOKEN_CREDENTIAL,
+    target_vertex_refusal,
+)
 from vibe.app_server.approvals import TARGET_PERMISSION_POLICY
 from vibe.app_server.models import ConfigIssue
 from vibe.app_server.protocol import ProtocolErrorCode
+from vibe.core.llm.completion_budget import (
+    CompletionPrice,
+    CompletionSpendBudget,
+    CompletionTokens,
+)
+from vibe.core.plugins import plugin_skill_runtime_path
+from vibe.core.session.session_lease import SessionLease, SessionLeaseBusy
 from vibe.core.types import Backend
 from vibe.observability.logging import logger
+from vibe.utils.env_names import names_ignore_case
 from vibe.utils.io import FileSignature, file_signature
 from vibe.utils.platform import CommandEnvironmentMode, host_command_environment_mode
 from vibe.utils.session_environment import credential_variables, fallback_cwd
@@ -241,6 +304,8 @@ if TYPE_CHECKING:
         AsyncIterator,
         Awaitable,
         Callable,
+        Iterable,
+        Iterator,
         Mapping,
         Sequence,
         Set as AbstractSet,
@@ -274,12 +339,10 @@ if TYPE_CHECKING:
     )
     from mistralai_vibe_local_harness.session_protocol import SessionSnapshot
     from mistralai_vibe_local_harness.vibe import (
-        CompletionPricing,
         LocalModelRoute,
         LocalRuntimeAdapterConfig,
         ProviderCredentialProvider,
         SessionConfig,
-        SharedCompletionBudget,
     )
     from mistralai_vibe_local_harness.vibe._storage import PluginLockV1
     from mistralai_vibe_local_harness.vibe.plugins import (
@@ -287,12 +350,14 @@ if TYPE_CHECKING:
         SessionPluginProjection,
     )
     from vibe.app_server._http_pool import TargetHttpTransportPool
+    from vibe.app_server._otel import ProcessOtel
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
     from vibe.app_server._skills import SkillProjection
     from vibe.app_server._unified_harness_backend_adapter import (
         UnifiedPluginProvider,
         UnifiedSessionContext,
     )
+    from vibe.app_server.protocol import ClientHookType
     from vibe.core.config import VibeConfigSchema
     from vibe.core.config.models import ProviderConfig
 
@@ -332,6 +397,7 @@ _COMPLETION_TYPES = {
     "openai": "openai",
     "openai-responses": "openai_responses",
     "anthropic": "anthropic",
+    "vertex-anthropic": "vertex_anthropic",
 }
 # As the local runtime's Responses adapter: other models (gpt-5, the o-series)
 # refuse a temperature.
@@ -347,41 +413,43 @@ class TargetSessionStore:
         sessions: Path,
         *,
         http_transport_pool: TargetHttpTransportPool | None = None,
+        otel: ProcessOtel | None = None,
     ) -> None:
         self._host = host
         self._sessions = sessions
         self._observations = TargetObservations()
         self._genai_spans = TargetGenAISpans(
-            self._config, roots=self._observations.root_of
+            self._config, roots=self._observations.root_of, otel=otel
         )
         self._recovery = TargetRecoveryTracker(
-            self._sessions,
-            local_live=lambda: (
-                self._open.keys() | self._manager._sessions.records.keys()
-            ),
+            self._sessions, local_live=self.local_live_session_ids
         )
         self._http_transport_pool = http_transport_pool
         self._manager = self._new_manager()
         self._session_locks: dict[str, _SessionLock] = {}
         # Vibe's lease of each Session open here, as the local runtime takes it:
         # Desktop shows the Session open elsewhere, and other processes'
-        # housekeeping leaves it alone. Held while the Session is in ``_open``.
+        # housekeeping leaves it alone. Held while the Session is in ``_open``,
+        # and after its last open closes until its deferred unload ends.
         self._leases: dict[str, SessionLease] = {}
+        # The writes to a closed Session's files that hold its lease, lent
+        # from ``_leases`` (``borrow_lease``): the lease stays until the last
+        # one gives it back, and an open here waits for that, up to
+        # ``_MAINTENANCE_WAIT_SECONDS``, then is refused as busy.
+        self._lent: dict[str, _LentLease] = {}
         self._open_stack: dict[str, list[_OpenRecord]] = {}
         self._open: dict[str, _OpenState] = {}
         self._transports: dict[str, set[TargetSessionApiTransport]] = {}
         self._runtime: dict[str, _RuntimeState] = {}
-        # The endpoint each root's last move to another provider wrote, which
-        # its loaded workspace keeps behind (``_running_endpoint``); dropped
-        # with the Session, whose next load binds a fresh workspace.
-        self._moved_endpoints: dict[str, Mapping[str, JsonValue]] = {}
         self._bound: dict[str, _BoundConfig] = {}
         # The records a start saves, which outlive a cancelled start: a delete
         # and the close wait for them.
         self._start_records: dict[str, asyncio.Future[None]] = {}
         self._deferred_unloads: dict[str, asyncio.Task[None]] = {}
+        self._ever_had_client_hooks: set[str] = set()
         self._titles_before_start: dict[str, str] = {}
         self._archives_before_start: dict[str, bool] = {}
+        self._owners_before_start: dict[str, JsonValue] = {}
         # Set while closed renames, archives or previews bind a Session no
         # open holds; an open's own folder (``_open``) comes first.
         self._closed_calls: dict[str, _ClosedCalls] = {}
@@ -411,26 +479,96 @@ class TargetSessionStore:
                 expected=True,
             )
 
+    def local_live_session_ids(self) -> set[str]:
+        return {*self._open, *self._leases, *self._manager.listed_session_ids()}
+
+    def open_turns_snapshot(self) -> dict[str, str | None]:
+        return {
+            sid: self.active_turn_id(sid)
+            for sid in self._open
+            if any(r.transport is not None for r in self._open_stack.get(sid, ()))
+        }
+
+    async def stamp_owner(
+        self, session_id: str, owner: JsonValue, *, only_unstamped: bool = False
+    ) -> bool:
+        session_root = self._sessions / session_id
+        if owner is None:
+            if not only_unstamped:
+                self._owners_before_start.pop(session_id, None)
+                if await asyncio.to_thread((session_root / TARGET_JOURNAL).is_file):
+                    await asyncio.to_thread(write_owner, session_root, None)
+            return False
+        if not await asyncio.to_thread((session_root / TARGET_JOURNAL).is_file):
+            if only_unstamped:
+                return self._owners_before_start.get(session_id) == owner
+            self._owners_before_start[session_id] = owner
+            return True
+        if only_unstamped:
+            current = await asyncio.to_thread(read_owner, session_root)
+            if current is not None:
+                return current == owner
+        self._owners_before_start.pop(session_id, None)
+        await asyncio.to_thread(write_owner, session_root, owner)
+        return True
+
+    async def _flush_held_owner(self, session_id: str) -> None:
+        if (owner := self._owners_before_start.get(session_id)) is not None:
+            await asyncio.to_thread(write_owner, self._sessions / session_id, owner)
+            self._owners_before_start.pop(session_id, None)
+
+    async def _left_turn_owned_by_other(
+        self, session_id: str, request: OpenRequest
+    ) -> bool:
+        if request.client_owner is None or request.interrupt_left_turn:
+            return False
+        stamped = await asyncio.to_thread(read_owner, self._sessions / session_id)
+        if stamped is None or stamped == request.client_owner:
+            return False
+        left = await self._recovery.saved_left_turns(session_id)
+        return bool(left) and not (
+            request.interrupt_unrecoverable_left_turn
+            and await self._recovery.is_exhausted(left)
+        )
+
     async def open(
         self, session_id: str, request: OpenRequest, *, create: bool
     ) -> OpenedSession:
-        async with self._session_lock(session_id):
-            # A new Session under the ID of one open here: its lease is ours.
-            if create and session_id in self._leases:
-                raise_session_backend_error(HarnessSessionBusyError(session_id))
-            try:
-                await self._take_lease(session_id)
-                # Again under the lease: a holder may have saved it meanwhile.
-                if create and await asyncio.to_thread(
-                    session_folder_exists, str(self._sessions.parent), session_id
+        deadline = asyncio.get_running_loop().time() + _MAINTENANCE_WAIT_SECONDS
+        while True:
+            await self._wait_for_lent_lease(session_id, deadline)
+            async with self._session_lock(session_id):
+                # Lent again before this open took the lock: wait for that
+                # write too, within the same bound.
+                if (
+                    session_id in self._lent
+                    and asyncio.get_running_loop().time() < deadline
                 ):
-                    raise_session_backend_error(HarnessSessionExistsError(session_id))
-                return await self._open_locked(session_id, request, create=create)
-            finally:
-                await self._release_lease_if_closed(session_id)
+                    continue
+                # A new Session under the ID of one held here (open, or kept loaded
+                # until its deferred unload): its lease is ours.
+                if create and session_id in self._leases:
+                    raise_session_backend_error(HarnessSessionBusyError(session_id))
+                # A write that borrowed the lease still holds it after the wait:
+                # refused as the lease would refuse it.
+                if session_id in self._lent:
+                    _raise_busy(SessionLeaseBusy(session_id, os.getpid()))
+                try:
+                    await self._take_lease(session_id)
+                    # Again under the lease: a holder may have saved it meanwhile.
+                    if create and await asyncio.to_thread(
+                        session_folder_exists, str(self._sessions.parent), session_id
+                    ):
+                        raise_session_backend_error(
+                            HarnessSessionExistsError(session_id)
+                        )
+                    return await self._open_locked(session_id, request, create=create)
+                finally:
+                    await self._release_lease_if_closed(session_id)
 
     async def _take_lease(self, session_id: str) -> None:
-        """Take Vibe's lease of ``session_id`` unless an open here holds it.
+        """Take Vibe's lease of ``session_id`` unless this store keeps it: an
+        open here, or a deferred unload, holds it.
 
         Refuses a Session another process holds as the local runtime does, with
         the holder's process, before the runtime's own lock would.
@@ -443,7 +581,7 @@ class TargetSessionStore:
         lease = SessionLease(root, session_id)
         try:
             await _acquire_lease(lease)
-        except HarnessSessionBusyError as busy:
+        except SessionLeaseBusy as busy:
             # As the local runtime does: a maintenance pass holds a Session's
             # lease for a moment under its own lease, so wait it out and try
             # once more. The wait is bounded: this open holds the Session's
@@ -454,15 +592,15 @@ class TargetSessionStore:
                 try:
                     await _acquire_lease(maintenance)
                     break
-                except HarnessSessionBusyError:
+                except SessionLeaseBusy:
                     if asyncio.get_running_loop().time() >= deadline:
-                        raise_session_backend_error(busy)
+                        _raise_busy(busy)
                     await asyncio.sleep(_MAINTENANCE_LEASE_RETRY_SECONDS)
             try:
                 try:
                     await _acquire_lease(lease)
-                except HarnessSessionBusyError:
-                    raise_session_backend_error(busy)
+                except SessionLeaseBusy:
+                    _raise_busy(busy)
                 self._leases[session_id] = lease
             finally:
                 await asyncio.to_thread(maintenance.release)
@@ -470,11 +608,74 @@ class TargetSessionStore:
         self._leases[session_id] = lease
 
     async def _release_lease_if_closed(self, session_id: str) -> None:
-        if session_id in self._open:
+        """Release Vibe's lease of a Session no open here holds.
+
+        A Session a deferred unload still keeps loaded keeps its lease: the
+        runtime's lock refuses other processes until the unload, which releases
+        the lease (``_unload_when_unwatched``). A lent lease stays until the
+        last write that borrowed it gives it back (``return_lease``).
+        """
+        if session_id in self._open or session_id in self._lent:
+            return
+        pending = self._deferred_unloads.get(session_id)
+        if (
+            pending is not None
+            and not pending.done()
+            and pending is not asyncio.current_task()
+        ):
             return
         lease = self._leases.pop(session_id, None)
         if lease is not None:
-            await asyncio.to_thread(lease.release)
+            # Out of ``_leases`` now: a cancellation, such as the store's close
+            # cancelling a deferred unload, must not skip the release.
+            await run_to_the_end(asyncio.to_thread(lease.release))
+
+    async def borrow_lease(self, session_id: str) -> bool:
+        """Lend this process's lease of a closed Session a deferred unload
+        keeps loaded here, for a write to its files; ``False`` when the store
+        keeps none for it.
+
+        The lease file refuses a second holder even in this process, so such a
+        write would read the Session as open in another process. Until the
+        write gives it back (``return_lease``), an open here waits for it, up
+        to ``_MAINTENANCE_WAIT_SECONDS``, then is refused as busy.
+        """
+        # Without waiting when the store keeps no such lease and nothing here
+        # holds or waits for the Session's lock, as for every Session of
+        # another runtime: the write takes the lease file itself. Under that
+        # lock, an open, a close or a release may hold the lease file while it
+        # is not in ``_leases``: the write waits for it to end.
+        if session_id not in self._leases and session_id not in self._session_locks:
+            return False
+        async with self._session_lock(session_id):
+            if session_id in self._open or session_id not in self._leases:
+                return False
+            self._lent.setdefault(session_id, _LentLease()).writes += 1
+            return True
+
+    async def return_lease(self, session_id: str) -> None:
+        """Give back a lease ``borrow_lease`` lent; the last one returned goes
+        if the deferred unload ended meanwhile.
+        """
+        async with self._session_lock(session_id):
+            lent = self._lent[session_id]
+            lent.writes -= 1
+            if lent.writes:
+                return
+            del self._lent[session_id]
+            lent.returned.set()
+            await self._release_lease_if_closed(session_id)
+
+    async def _wait_for_lent_lease(self, session_id: str, deadline: float) -> None:
+        """Wait, until the loop time ``deadline``, for the writes that
+        borrowed the Session's lease to give it back.
+        """
+        lent = self._lent.get(session_id)
+        if lent is None:
+            return
+        with suppress(TimeoutError):
+            async with asyncio.timeout_at(deadline):
+                await lent.returned.wait()
 
     async def fork(
         self, source_id: str, request: OpenRequest, *, entry_id: str | None
@@ -482,6 +683,7 @@ class TargetSessionStore:
         """Fork ``source_id``, then open the fork as a reopen does."""
         async with self._session_lock(source_id):
             forked = await self._fork_source(source_id, request, entry_id=entry_id)
+            live_namespaces = self._live_mcp_namespaces(source_id) or None
         fork_id = forked.state.session.id
         try:
             # A cancellation cannot stop the copy's thread: the delete below
@@ -491,6 +693,7 @@ class TargetSessionStore:
                     _copy_started_records,
                     self._sessions / source_id,
                     self._sessions / fork_id,
+                    live_namespaces,
                 )
             )
             await run_to_the_end(
@@ -552,10 +755,15 @@ class TargetSessionStore:
         self, source_id: str, request: OpenRequest, *, entry_id: str | None
     ) -> target_procedures.SessionForkResponse:
         """Ask the target for the fork, loading a source no client has open."""
+        if source_id not in self._open:
+            await self._verify_closed_source_has_no_active_client_hooks(source_id)
         attachment = LocalSessionTransport.attach(self._manager)
         forked: target_procedures.SessionForkResponse | None = None
         try:
-            with fork_refusals(source_id, entry_id):
+            with (
+                _saved_hook_journal_refusals(source_id, is_subagent=False),
+                fork_refusals(source_id, entry_id),
+            ):
                 after_turn_id = (
                     None
                     if entry_id is None
@@ -611,6 +819,10 @@ class TargetSessionStore:
     ) -> tuple[str | None, _TargetCredentials | None]:
         if not create:
             self._require_unowned(session_id, request.owner)
+            if session_id not in self._open and await self._left_turn_owned_by_other(
+                session_id, request
+            ):
+                raise_session_backend_error(HarnessSessionBusyError(session_id))
         self._prune_released()
         bound = self._bound.get(session_id)
         provider = (
@@ -653,12 +865,11 @@ class TargetSessionStore:
         # opens: its running Turn may call the model meanwhile.
         earlier = self._observations.host_context_source(session_id)
 
+        initial_adapter_config = request.derivation.adapter_config
+        opened_instructions = request.derivation.core_config.system_instructions
+
         def derived() -> LocalRuntimeAdapterConfig:
-            return (
-                request.derivation.adapter_config
-                if opened is None
-                else opened.derived.local
-            )
+            return initial_adapter_config if opened is None else opened.derived.local
 
         def attribution() -> dict[str, str]:
             if opened is None and earlier is not None:
@@ -671,9 +882,51 @@ class TargetSessionStore:
 
         prior_runtime = self._runtime.get(session_id)
         observations = TargetObservationQueue()
-        mcp = TargetSessionMCP(request.context, session_id)
-        connectors = TargetSessionConnectors(request.context, session_id)
+        (
+            plugin_binder,
+            plugin_provider,
+            plugin_lock,
+        ) = await self._bind_session_plugins(session_id, request, create=create)
+        mcp: TargetSessionMCP | None = None
+        connectors: TargetSessionConnectors | None = None
+        attachment: LocalManagerAttachment | None = None
+        initial_context: UnifiedSessionContext | None = None
+
+        async def cleanup() -> None:
+            if attachment is not None:
+                self._rollback_open_record(session_id, observations, prior_runtime)
+            async with AsyncExitStack() as stack:
+                if plugin_binder is not None:
+                    stack.push_async_callback(
+                        self._release_plugin_binder_if_unused, session_id, plugin_binder
+                    )
+                for resource in (connectors, mcp):
+                    if resource is not None:
+                        stack.push_async_callback(resource.aclose)
+                if attachment is not None:
+                    stack.push_async_callback(attachment.close)
+
         try:
+            context = await self._bound_open_context(
+                session_id, request.context, plugin_binder, plugin_provider
+            )
+            mcp = TargetSessionMCP(
+                context, session_id, http_transport_pool=self._http_transport_pool
+            )
+            context = replace(
+                context, mcp_authorization_adapter=mcp.authorization_adapter
+            )
+            initial_context = context
+            connectors = TargetSessionConnectors(
+                context,
+                session_id,
+                # Its model calls send the same: ``completion_metadata`` in ``_bind``.
+                lambda: self._completion_metadata(session_id),
+                http_transport_pool=self._http_transport_pool,
+            )
+            pins, saved_mcps, restore_mcp = await self._prepare_resumed_mcp(
+                session_id, observations=observations, mcp=mcp, create=create
+            )
             attachment = await self._admit_open_record(
                 session_id,
                 request=request,
@@ -684,13 +937,31 @@ class TargetSessionStore:
                 attribution=attribution,
                 derived=derived,
                 # The context of the folder it runs in now: a move replaces it.
-                context=lambda: request.context if opened is None else opened.context,
+                context=lambda: (
+                    opened.context
+                    if opened is not None
+                    else cast("UnifiedSessionContext", initial_context)
+                ),
+                workspace_roots=lambda: (
+                    initial_adapter_config.workspace.roots
+                    if opened is None
+                    else opened.workspace.roots
+                ),
+                active_turn_id=lambda: (
+                    None if opened is None else opened.active_turn_id
+                ),
+                live_running_turn_agent=lambda: (
+                    None if opened is None else (True, opened.running_turn_agent)
+                ),
                 prior_runtime=prior_runtime,
-                mcp=mcp,
+                mcp=mcp if restore_mcp is None else None,
                 connectors=connectors,
+                restore_mcp=restore_mcp,
+                pins=pins,
+                hooks_ready=create,
             )
         except BaseException:
-            await _close_integrations(mcp, connectors)
+            await cleanup()
             raise
 
         ended_left_turn = False
@@ -698,22 +969,39 @@ class TargetSessionStore:
         before_event_id: str | None = None
         opened_at = 0
         reopen_record: LocalSessionRecord | None = None
+        verified_children: set[str] = set()
+        was_resident = False
         try:
             if not create:
                 saved_message_id = await self._saved_message_id(session_id)
+                was_resident = session_id in self._manager._sessions.records
                 before_event_id = _last_event_id(
                     self._manager._sessions.records.get(session_id)
                 )
                 opened_at = now_ms()
                 interrupt_left, saved_left = await self._recovery.prepare_reopen(
                     session_id,
-                    resident=session_id in self._manager._sessions.records,
+                    resident=was_resident,
                     interrupt_left_turn=request.interrupt_left_turn,
                     interrupt_unrecoverable_left_turn=(
                         request.interrupt_unrecoverable_left_turn
                     ),
+                    before_count=lambda will_interrupt, saved_left: (
+                        self._verify_resume_client_hooks_before_reopen(
+                            session_id,
+                            context,
+                            interrupt_left=will_interrupt,
+                            saved_left=saved_left,
+                            verified_children=verified_children,
+                            pins=pins,
+                        )
+                    ),
                 )
-                with session_refusals(session_id):
+                self._mark_open_hooks_ready(
+                    session_id, observations, when=not was_resident
+                )
+                self._record_root_left_turns(session_id, saved_left)
+                with _saved_hook_journal_refusals(session_id, is_subagent=False):
                     # Takes the lock, so a Session another process holds fails here.
                     # A reopen from the files ends the left Turns before they
                     # call the model; a Session open here keeps its Turns.
@@ -724,12 +1012,20 @@ class TargetSessionStore:
                         else None,
                     ) as record:
                         reopen_record = record
+                        self._finish_mcp_restore(session_id, record.agent_config)
                         left_turn = await self._learn_left_turn(
                             attachment, session_id, record=record
                         )
                         reopen_ended = record.state is not None and _ended_since(
                             record.state.turns, opened_at
                         )
+                await self._ensure_resident_running_turn_agent(
+                    session_id,
+                    left_turn if was_resident and not interrupt_left else None,
+                    request.context,
+                    reopen_record,
+                    pins,
+                )
                 if interrupt_left:
                     # The root's Turn and its subagents' each run on their own:
                     # a root left idle still carries on its subagents' Turns.
@@ -750,26 +1046,8 @@ class TargetSessionStore:
                         or subagent_ended
                     )
                     await self._recovery.reset(member_ids=(m for m, _ in saved_left))
-                if ended_left_turn or left_turn is None:
-                    await _sync_context_limits(
-                        attachment,
-                        session_id,
-                        request.context,
-                        request.derivation.session_config,
-                        turn_limit=turn_limit,
-                    )
-            pins = await TargetSessionPins.load(
-                self._sessions / session_id, create=create
-            )
-            (
-                plugin_binder,
-                plugin_provider,
-                plugin_lock,
-            ) = await self._bind_session_plugins(session_id, request, create=create)
         except BaseException:
-            self._rollback_open_record(session_id, observations, prior_runtime)
-            await attachment.close()
-            await _close_integrations(mcp, connectors)
+            await cleanup()
             raise
         if create and request.title is not None and request.title.strip():
             self._titles_before_start[session_id] = request.title.strip()
@@ -784,7 +1062,7 @@ class TargetSessionStore:
                         session,
                         cast(TargetSessionApiTransport, transport),
                         opened_in=Path(cwd),
-                        opened_instructions=request.derivation.core_config.system_instructions,
+                        opened_instructions=opened_instructions,
                     )
                 )
                 if create
@@ -822,14 +1100,24 @@ class TargetSessionStore:
             connectors=connectors,
             attachments_root=self._sessions / session_id / "attachments",
             workspace_roots=request.derivation.adapter_config.workspace.roots,
+            hook_env=lambda: self._root_hook_env(session_id, Path(session.cwd)),
+            saved_core_mcps=saved_mcps.keys(),
+            data_store=SessionDataStore(self._sessions / session_id),
+            running_turn_agent=(
+                open_state.saved_running_turn_agent[0]
+                if (open_state := self._open.get(session_id)) is not None
+                else None
+            ),
         )
-        session.context = request.context
+        session.context = context
         session.move_provider = partial(self._move_provider, session)
+        session.relist_mcps = partial(self._relist_mcps, session_id)
         session.set_plugin_lock(plugin_lock)
         if plugin_binder is not None:
             _binder = plugin_binder
             session.read_plugin_info_fn = lambda: _binder.info(session_id=session_id)
         opened = session
+        initial_context = None
         commands = _commands(
             session, transport, turn_limit=lambda: self.turn_limit(session_id)
         )
@@ -842,22 +1130,41 @@ class TargetSessionStore:
         for record in self._open_stack.get(session_id, ()):
             if record.observations is observations:
                 record.plugin_session = plugin_session
-        if not create and session.active_turn_id is None:
+        if not create:
             try:
-                await commands.write_mcps(mcp.api_sources())
-                await connectors.read()
-                await commands.write_connectors(connectors.api_configuration())
-            except BaseException:
-                self._rollback_open_record(session_id, observations, prior_runtime)
-                if plugin_binder is not None:
-                    await self._release_plugin_binder_if_unused(
-                        session_id, plugin_binder
+                # After the plugin bind, so the skills it writes include theirs.
+                await self._sync_or_verify_resume_config_after_reopen(
+                    attachment,
+                    session_id,
+                    context,
+                    request.derivation.session_config,
+                    turn_limit=turn_limit,
+                    plugins=(
+                        plugin_provider.bound(session_id)
+                        if plugin_provider is not None
+                        else None
                     )
-                await attachment.close()
-                await _close_integrations(mcp, connectors)
+                    or context.plugins,
+                    left_turn=left_turn,
+                    ended_left_turn=ended_left_turn,
+                    verified_children=verified_children,
+                )
+                self._mark_open_hooks_ready(session_id, observations)
+                if session.active_turn_id is None:
+                    await _sync_resumed_mcps(
+                        session,
+                        mcp=mcp,
+                        pins=pins,
+                        saved_mcps=saved_mcps,
+                        write_mcps=commands.write_mcps,
+                    )
+                    await connectors.read()
+                    await commands.write_connectors(connectors.agent_configuration())
+                else:
+                    session.mark_capabilities_dirty()
+            except BaseException:
+                await cleanup()
                 raise
-        elif not create:
-            session.mark_capabilities_dirty()
         session.reopen_notices = _record_reopen_notices(
             None
             if create
@@ -868,7 +1175,7 @@ class TargetSessionStore:
 
         self.set_turn_limit(session_id, turn_limit)
         return OpenedSession(
-            host=self._host, session=session, context=request.context, commands=commands
+            host=self._host, session=session, context=context, commands=commands
         )
 
     async def _start(
@@ -907,6 +1214,12 @@ class TargetSessionStore:
             workdir=session.cwd,
             mcp=session.mcp,
             connectors=session.connectors,
+            plugins=(
+                context.plugin_provider.bound(session_id)
+                if context.plugin_provider is not None
+                else None
+            )
+            or context.plugins,
         )
         initial_tools = transport.declared_tools
         agent_config = agent_config.model_copy(
@@ -928,6 +1241,7 @@ class TargetSessionStore:
         )
         self._set_credentials(session_id, context, started_on)
         try:
+            await session.persist_dropped_mcp_namespaces_before_start(started_in.mcps)
             (
                 started,
                 started_tools,
@@ -938,6 +1252,7 @@ class TargetSessionStore:
         except BaseException:
             session.provider = None
             raise
+        session.note_core_mcps(started_in.mcps.keys())
         probed: tuple[LocalToolDefinition, ...] | None = None
         if fallback_error is not None:
             agent_config = agent_config.model_copy(
@@ -1033,6 +1348,7 @@ class TargetSessionStore:
                     "save its plugin lock": lambda: self._save_plugin_lock(
                         session_id, session
                     ),
+                    "stamp its owner": lambda: self._flush_held_owner(session_id),
                 },
             )
         )
@@ -1054,6 +1370,44 @@ class TargetSessionStore:
                     self._send_held_archive(session_id)
                 ),
             },
+        )
+
+    async def _bound_open_context(
+        self,
+        session_id: str,
+        context: UnifiedSessionContext,
+        plugin_binder: SessionPluginBinder | None,
+        plugin_provider: UnifiedPluginProvider | None,
+    ) -> UnifiedSessionContext:
+        if plugin_binder is None:
+            return context
+        bound_plugin_mcp = next(
+            (
+                rec.plugin_session.session.context.plugin_mcp
+                for rec in reversed(self._open_stack.get(session_id, ()))
+                if rec.plugin_session is not None
+                and rec.plugin_session.session.context is not None
+            ),
+            context.plugin_mcp,
+        )
+        bound_catalog = context.mcp_catalog
+        if context.config_orchestrator.config.enable_mcp:
+            from vibe.app_server._runtime import merge_plugin_mcp_into_catalog
+            from vibe.app_server._unified_harness_backend_adapter import (
+                _configured_mcp_catalog,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            bound_catalog = merge_plugin_mcp_into_catalog(
+                await _configured_mcp_catalog(context),
+                bound_plugin_mcp,
+                authentication=context.mcp_authentication,
+                principal_scope=context.mcp_principal_scope,
+            )
+        return replace(
+            context,
+            mcp_catalog=bound_catalog,
+            plugin_mcp=bound_plugin_mcp,
+            plugin_provider=plugin_provider or context.plugin_provider,
         )
 
     async def _bind_session_plugins(
@@ -1152,17 +1506,8 @@ class TargetSessionStore:
                 for s in current.skills
                 if isinstance(s, RunningMaterializedSkill) and s.name not in strip
             ]
-            if bound is not None:
-                seen = {s.name for s in skills}
-                skills.extend(
-                    MaterializedSkillDefinition(
-                        name=ps.name,
-                        description=ps.description,
-                        path=str(ps.skill_path),
-                    )
-                    for ps in bound.materialized.resolution.skills.values()
-                    if ps.name not in seen
-                )
+            seen = {s.name for s in skills}
+            skills.extend(s for s in _plugin_skills(bound) if s.name not in seen)
             subagents = (
                 _subagent_configs(
                     context, derived, _Root(skills=skills or None), plugins=bound
@@ -1362,8 +1707,8 @@ class TargetSessionStore:
         held = SessionLease(self._sessions.parent, session_id)
         try:
             await _acquire_lease(held)
-        except HarnessSessionBusyError as busy:
-            raise_session_backend_error(busy)
+        except SessionLeaseBusy as busy:
+            _raise_busy(busy)
         try:
             await self._update_closed_catalog(
                 session_id, "app_server/catalog/rename", params
@@ -1403,6 +1748,395 @@ class TargetSessionStore:
         await self._update_closed_catalog(
             session_id, "app_server/catalog/archive", params
         )
+
+    async def _verify_closed_source_has_no_active_client_hooks(
+        self, source_id: str
+    ) -> None:
+        """Refuse forking a closed source that has unfinished work and saved client hooks."""
+        if source_id in self._manager._sessions.records:
+            active_members = [
+                member
+                for member in self._manager._sessions.tree(source_id)
+                if (
+                    member.state is not None and member.state.active_turn_id is not None
+                )
+                or _resident_member_has_pending_non_turn_work(
+                    self._manager._sessions, member
+                )
+            ]
+            for member in active_members:
+                hooks = (
+                    member.agent_config.hooks if member.agent_config is not None else ()
+                )
+                if installed := _installed_client_hook_definitions(hooks):
+                    raise _client_hook_resume_conflict((), installed)
+            return
+        await self._recovery.saved_left_turns(source_id)
+        if not self._recovery.has_saved_client_hooks(
+            source_id
+        ) and not self._recovery.saved_children_need_hook_check(source_id):
+            return
+        journal = self._sessions / source_id / TARGET_JOURNAL
+        files = _open_session_files(journal)
+        with _saved_hook_journal_refusals(source_id, is_subagent=False):
+            snapshot = await files.lock(source_id)
+            try:
+                conflict = await self._find_saved_tree_hook_conflict(
+                    source_id, journal, snapshot, ()
+                )
+            finally:
+                files.unlock()
+        if conflict is not None:
+            _, conflict_installed = conflict
+            raise _client_hook_resume_conflict((), conflict_installed)
+
+    async def _verify_resume_client_hooks_before_reopen(
+        self,
+        session_id: str,
+        context: UnifiedSessionContext,
+        *,
+        interrupt_left: bool,
+        saved_left: Sequence[tuple[str, str]],
+        verified_children: set[str] | None = None,
+        pins: TargetSessionPins | None = None,
+    ) -> None:
+        """Refuse reopening an active saved tree or mismatched subagent tree before workers start."""
+        if (
+            not interrupt_left
+            and any(member_id == session_id for member_id, _ in saved_left)
+            and (
+                _context_has_hooks(context)
+                or self._recovery.has_saved_client_hooks(session_id)
+            )
+        ):
+            await self._load_and_verify_saved_running_turn_agent(session_id, pins)
+        requested = _requested_client_hook_definitions(context)
+        if (record := self._manager._sessions.records.get(session_id)) is not None:
+            tree = list(self._manager._sessions.tree(session_id))
+            await _verify_resident_and_saved_children_before_reopen(
+                self._manager,
+                getattr(self, "_sessions", None),
+                session_id,
+                record,
+                tree,
+                requested,
+                check_saved_children=bool(
+                    requested
+                    or interrupt_left
+                    or saved_left
+                    or _record_ever_had_client_hooks(record)
+                    or session_id in getattr(self, "_ever_had_client_hooks", ())
+                ),
+                verified_children=verified_children,
+            )
+            turn_members = [
+                member
+                for member in tree
+                if member.state is not None and member.state.active_turn_id is not None
+            ]
+            non_turn_members = [
+                member
+                for member in tree
+                if member not in turn_members
+                and _resident_member_has_pending_non_turn_work(
+                    self._manager._sessions, member
+                )
+            ]
+            active_members = (
+                non_turn_members
+                if interrupt_left
+                else [*turn_members, *non_turn_members]
+            )
+            if not active_members:
+                return
+            for member in (
+                record,
+                *(m for m in active_members if m.session_id != session_id),
+            ):
+                hooks = (
+                    member.agent_config.hooks if member.agent_config is not None else ()
+                )
+                installed = _installed_client_hook_definitions(hooks)
+                if installed != requested:
+                    raise _client_hook_resume_conflict(requested, installed)
+            return
+        if self._recovery.has_unreadable_root(session_id):
+            raise SessionBackendError(
+                ProtocolErrorCode.CONFLICT,
+                f"Session '{session_id}' has an unreadable saved journal.",
+            )
+        if (
+            unreadable := self._recovery.unreadable_running_child(session_id)
+        ) is not None:
+            _raise_for_unreadable_running_child(unreadable)
+        if not requested and not self._recovery.has_saved_client_hooks(session_id):
+            needs_child_check = self._recovery.saved_children_need_hook_check(
+                session_id
+            )
+            interrupt_children = bool(
+                interrupt_left
+                and saved_left
+                and self._recovery.has_saved_children(session_id)
+            )
+            if not needs_child_check and not interrupt_children:
+                return
+            child_ids = self._recovery.saved_child_ids(session_id)
+            if child_ids:
+                await _verify_saved_children_without_root_lock(
+                    self._sessions,
+                    child_ids,
+                    requested,
+                    verified_children=verified_children,
+                )
+                return
+        journal = self._sessions / session_id / TARGET_JOURNAL
+        files = _open_session_files(journal)
+        conflict: tuple[Literal["subagent", "active"], list[Any]] | None = None
+        with _saved_hook_journal_refusals(session_id, is_subagent=False):
+            snapshot = await files.lock(session_id)
+            try:
+                conflict = await self._find_saved_tree_hook_conflict(
+                    session_id,
+                    journal,
+                    snapshot,
+                    requested,
+                    interrupt_left=interrupt_left,
+                    saved_left=saved_left,
+                    check_all_children=True,
+                    verified_children=verified_children,
+                )
+            finally:
+                files.unlock()
+        if conflict is not None:
+            kind, installed = conflict
+            if kind == "subagent":
+                raise _subagent_client_hook_resume_conflict(requested, installed)
+            raise _client_hook_resume_conflict(requested, installed)
+
+    async def _find_saved_tree_hook_conflict(
+        self,
+        session_id: str,
+        journal: Path,
+        snapshot: Any,
+        requested: Sequence[Any],
+        *,
+        interrupt_left: bool = False,
+        saved_left: Sequence[tuple[str, str]] = (),
+        check_all_children: bool = False,
+        verified_children: set[str] | None = None,
+    ) -> tuple[Literal["subagent", "active"], list[Any]] | None:
+        if snapshot is None:
+            return None
+        left_turns = await self._recovery.saved_left_turns(session_id)
+        with _saved_hook_journal_refusals(session_id, is_subagent=False):
+            root_state = await load_reopen_state(journal, session_id)
+        left_turn_ids = {member_id for member_id, _ in left_turns}
+        pending: list[tuple[str, RuntimeSessionState | None]] = [
+            (session_id, root_state)
+        ]
+        seen = {session_id}
+        any_active_work = bool(left_turns)
+        saved_children: list[tuple[str, RuntimeSessionState | None]] = []
+        active_children: list[tuple[str, RuntimeSessionState]] = []
+        while pending:
+            member_id, state = pending.pop(0)
+            if state is None:
+                with _saved_hook_journal_refusals(
+                    member_id, is_subagent=member_id != session_id
+                ):
+                    state = await load_reopen_state(
+                        self._sessions / member_id / TARGET_JOURNAL, member_id
+                    )
+            if member_id != session_id:
+                saved_children.append((member_id, state))
+            if state is None:
+                continue
+            member_active = member_id in left_turn_ids or _saved_state_has_active_work(
+                state
+            )
+            if member_active:
+                any_active_work = True
+                if member_id != session_id:
+                    active_children.append((member_id, state))
+            for child in state.children.values():
+                if not isinstance(child, RunningChild | IdleChild | FailedChild):
+                    continue
+                child_id = str(child.session_id)
+                if child_id not in seen:
+                    seen.add(child_id)
+                    pending.append((child_id, None))
+        if (
+            check_all_children
+            and (
+                conflict := await _first_saved_child_hook_conflict(
+                    self._sessions,
+                    saved_children,
+                    requested,
+                    verified_children=verified_children,
+                )
+            )
+            is not None
+        ):
+            return ("subagent", conflict)
+        # On a cold session, interruptLeftTurn only cancels saved left turns — it
+        # does not cancel queued pending inputs or other non-turn pending work.
+        if (interrupt_left and saved_left) or not any_active_work:
+            return None
+        if (
+            conflict := _saved_member_hook_conflict(snapshot, root_state, requested)
+        ) is not None:
+            return ("active", conflict)
+        if (
+            not check_all_children
+            and (
+                conflict := await _first_saved_child_hook_conflict(
+                    self._sessions, active_children, requested
+                )
+            )
+            is not None
+        ):
+            return ("active", conflict)
+        return None
+
+    def _tree_has_client_hooks(self, session_id: str) -> bool:
+        return any(
+            member.agent_config is not None
+            and bool(_installed_client_hook_definitions(member.agent_config.hooks))
+            for member in self._manager._sessions.tree(session_id)
+        )
+
+    def _verify_resident_subagent_client_hooks(
+        self, subagent_turns: Sequence[tuple[str, str]], context: UnifiedSessionContext
+    ) -> None:
+        requested = _requested_client_hook_definitions(context)
+        for child_id, _ in subagent_turns:
+            child = self._manager._sessions.records.get(child_id)
+            if child is None:
+                continue
+            hooks = child.agent_config.hooks if child.agent_config is not None else ()
+            installed = _installed_client_hook_definitions(hooks)
+            if installed != requested:
+                raise _client_hook_resume_conflict(requested, installed)
+
+    async def _sync_or_verify_resume_config_after_reopen(
+        self,
+        attachment: LocalManagerAttachment,
+        session_id: str,
+        context: UnifiedSessionContext,
+        derived: SessionConfig,
+        *,
+        turn_limit: int | None,
+        plugins: Any | None = None,
+        left_turn: str | None,
+        ended_left_turn: bool,
+        verified_children: set[str] | None = None,
+    ) -> None:
+        if ended_left_turn or left_turn is None:
+            if not ended_left_turn and (
+                _requested_client_hook_definitions(context)
+                or self._tree_has_client_hooks(session_id)
+            ):
+                subagent_turns, _ = self._learn_left_subagent_turns(
+                    session_id, ended_since=now_ms()
+                )
+                if subagent_turns:
+                    await _ensure_target_resume_client_hooks(
+                        attachment, session_id, context
+                    )
+                    self._verify_resident_subagent_client_hooks(subagent_turns, context)
+            await self._verify_existing_subagent_client_hooks(
+                attachment, session_id, context, verified_children=verified_children
+            )
+            await _sync_context_limits(
+                attachment,
+                session_id,
+                context,
+                derived,
+                turn_limit=turn_limit,
+                plugins=plugins,
+            )
+            if _requested_client_hook_definitions(
+                context
+            ) or self._tree_has_client_hooks(session_id):
+                self._ever_had_client_hooks.add(session_id)
+            return
+        await _ensure_target_resume_client_hooks(attachment, session_id, context)
+        if _requested_client_hook_definitions(context) or self._tree_has_client_hooks(
+            session_id
+        ):
+            self._ever_had_client_hooks.add(session_id)
+            subagent_turns, _ = self._learn_left_subagent_turns(
+                session_id, ended_since=now_ms()
+            )
+            if subagent_turns:
+                self._verify_resident_subagent_client_hooks(subagent_turns, context)
+        await self._verify_existing_subagent_client_hooks(
+            attachment, session_id, context, verified_children=verified_children
+        )
+
+    async def _verify_existing_subagent_client_hooks(
+        self,
+        attachment: LocalManagerAttachment,
+        session_id: str,
+        context: UnifiedSessionContext,
+        *,
+        verified_children: set[str] | None = None,
+    ) -> None:
+        """Refuse rebinding a root before mutating it when an existing subagent's
+        persisted client:* hooks differ from the requested ordered bindings.
+
+        The Harness refuses ``app_server/session/config/write`` on subagent
+        sessions, so existing child hooks cannot be rewritten on resume.
+        Resident children are checked from in-memory records; unloaded children
+        are checked via bounded saved-file reads when client hooks are active,
+        requested, or were ever attached to this session, never reopening idle
+        children via ``config/read``.
+        """
+        root_record = self._manager._sessions.records.get(session_id)
+        if root_record is None or not getattr(root_record, "has_children", False):
+            return
+        requested = _requested_client_hook_definitions(context)
+        sessions_dir = getattr(self, "_sessions", None)
+        ever_had = getattr(self, "_ever_had_client_hooks", None)
+        check_unloaded = bool(
+            requested
+            or _record_ever_had_client_hooks(root_record)
+            or (ever_had is not None and session_id in ever_had)
+            or self._recovery.has_saved_client_hooks(session_id)
+            or self._recovery.saved_children_need_hook_check(session_id)
+        )
+        unloaded = getattr(self._manager._sessions, "unloaded_children", ())
+        pending = [session_id]
+        seen = {session_id}
+        while pending:
+            parent_id = pending.pop(0)
+            for item in await _list_subagents_via_session_api(attachment, parent_id):
+                child_id = item.session.id
+                if child_id in seen:
+                    continue
+                seen.add(child_id)
+                pending.append(child_id)
+                child_record = self._manager._sessions.records.get(child_id)
+                if child_record is not None:
+                    installed = _record_client_hook_definitions(child_record)
+                    if installed != list(requested):
+                        raise _subagent_client_hook_resume_conflict(
+                            requested, installed
+                        )
+                    continue
+                if sessions_dir is not None and child_id in unloaded:
+                    if not check_unloaded or (
+                        verified_children is not None and child_id in verified_children
+                    ):
+                        continue
+                    if (
+                        conflict := await _read_saved_child_conflict(
+                            sessions_dir, child_id, requested
+                        )
+                    ) is not None:
+                        raise _subagent_client_hook_resume_conflict(requested, conflict)
+                    continue
+                await _verify_child_client_hooks(attachment, child_id, requested)
 
     async def _update_closed_catalog(
         self,
@@ -1524,7 +2258,7 @@ class TargetSessionStore:
                     calls.runtime = self._runtime[session_id] = _RuntimeState(
                         credentials=credentials
                     )
-            manager = self._new_manager()
+            manager = self._new_manager(shared=False)
             try:
                 yield manager
             finally:
@@ -1543,7 +2277,7 @@ class TargetSessionStore:
                 ):
                     self._bound.pop(session_id, None)
 
-    def _new_manager(self) -> LocalSessionManager:
+    def _new_manager(self, *, shared: bool = True) -> LocalSessionManager:
         sessions = self._sessions
         manager_kwargs: dict[str, Any] = (
             {"http_transport_pool": self._http_transport_pool}
@@ -1551,7 +2285,9 @@ class TargetSessionStore:
             else {}
         )
         return LocalSessionManager(
-            contextual_binding_factory=self._bind,
+            contextual_binding_factory=(
+                self._bind if shared else partial(self._bind, shared=False)
+            ),
             journal_factory=lambda session_id: JsonFileSessionJournal(
                 sessions / session_id / TARGET_JOURNAL
             ),
@@ -1608,10 +2344,9 @@ class TargetSessionStore:
                                 self._schedule_deferred_unload(session_id)
                     finally:
                         # After the unload, so another process that takes the
-                        # lease usually finds the runtime's lock free too. A
-                        # follower can keep the Session loaded a while longer:
-                        # the lease says a client has it open, and the
-                        # runtime's lock still refuses another process.
+                        # lease finds the runtime's lock free too. A follower
+                        # that keeps the Session loaded keeps the lease with
+                        # the runtime's lock, until the deferred unload.
                         await self._release_lease_if_closed(session_id)
 
         task = asyncio.create_task(_close())
@@ -1664,6 +2399,27 @@ class TargetSessionStore:
         task.add_done_callback(_cleanup)
 
     async def _unload_when_unwatched(self, session_id: str) -> None:
+        """Unload a closed Session once nothing keeps it loaded, then release
+        Vibe's lease unless an open took the Session back meanwhile.
+
+        When the manager ends, deletes or closes the Session instead, the wait
+        stops without an unload and the lease goes at once, possibly just
+        before the Session leaves memory. A cancelled unload leaves the lease
+        to its canceller: an open keeps it, and a delete or the store's close
+        releases it.
+        """
+        cancelled = False
+        try:
+            await self._wait_and_unload(session_id)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if not cancelled and session_id in self._leases:
+                async with self._session_lock(session_id):
+                    await self._release_lease_if_closed(session_id)
+
+    async def _wait_and_unload(self, session_id: str) -> None:
         manager = self._manager
         while manager._close_task is None:
             if (
@@ -1674,9 +2430,10 @@ class TargetSessionStore:
                 return
             if session_id not in manager._sessions.records:
                 async with self._session_lock(session_id):
-                    if session_id in self._open or await self._unload_session(
-                        session_id
-                    ):
+                    if session_id in self._open:
+                        return
+                    if await self._unload_session(session_id):
+                        await self._release_lease_if_closed(session_id)
                         return
                 continue
             residencies = [
@@ -1695,6 +2452,9 @@ class TargetSessionStore:
                 if session_id in self._open:
                     return
                 if await self._unload_session(session_id):
+                    # In the same hold as the unload: another process that sees
+                    # the lease free finds the runtime's lock free too.
+                    await self._release_lease_if_closed(session_id)
                     return
 
     async def _unload_session(self, session_id: str) -> bool:
@@ -1757,13 +2517,13 @@ class TargetSessionStore:
                 if errors:
                     raise BaseExceptionGroup("Local Session unload failed", errors)
                 await self._recovery.reset(session_id)
+                self._ever_had_client_hooks.discard(session_id)
                 return True
 
     def _drop_bound_state(self, session_id: str, *, force: bool = False) -> None:
         self._bound.pop(session_id, None)
         if force or session_id not in self._open:
             self._runtime.pop(session_id, None)
-            self._moved_endpoints.pop(session_id, None)
 
     @asynccontextmanager
     async def _using_execution(self, session_id: str) -> AsyncIterator[Any]:
@@ -1779,6 +2539,49 @@ class TargetSessionStore:
                 raise SessionBackendError(
                     ProtocolErrorCode.CONFLICT, str(exc), expected=True
                 ) from exc
+
+    async def stop_background_processes(
+        self, session_id: str, *, before_entry_id: str
+    ) -> list[str]:
+        """Stop running processes and return IDs started before ``before_entry_id``."""
+        async with self._using_execution(session_id) as execution:
+            runtime = execution._runtime
+            if runtime is None:
+                raise SessionBackendError(
+                    ProtocolErrorCode.NOT_FOUND, "Session runtime is not open."
+                )
+            await runtime.retry_publications()
+            state = execution.record._require_state()
+            if not any(p.status == "running" for p in state.background_processes):
+                return []
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    runtime.wait_until_rewindable(ignore_running_processes=True),
+                    timeout=1.0,
+                )
+            await execution.record.materialize_history()
+            state = execution.record._require_state()
+            try:
+                removed_ids = plan_rewind(
+                    state.history.items if state.history is not None else [],
+                    state.turns.items if state.turns is not None else [],
+                    before_entry_id,
+                ).removed_process_ids_for(session_id)
+            except RewindRefusedError as exc:
+                raise_rewind_rejected(exc)
+            with process_control_refusals():
+                stopped = await runtime.stop_background_processes()
+            if stopped is None:
+                raise SessionBackendError(
+                    ProtocolErrorCode.CONFLICT,
+                    "The Session has work in progress.",
+                    {"harnessCode": "session_busy"},
+                )
+            return [
+                process.process_id
+                for process in stopped
+                if process.status == "stopped" and process.process_id not in removed_ids
+            ]
 
     async def close(self) -> None:
         """Saved Sessions stay as their files hold them."""
@@ -1805,8 +2608,6 @@ class TargetSessionStore:
                         session_id,
                         exc_info=True,
                     )
-            # The app server exits without flushing: send the queued spans.
-            await asyncio.to_thread(self._genai_spans.flush)
 
     def _config(self, session_id: str) -> VibeConfigSchema | None:
         state = self._open.get(session_id)
@@ -1823,20 +2624,82 @@ class TargetSessionStore:
         return _target_credentials(context, provider)
 
     def _set_credentials(
-        self, session_id: str, context: UnifiedSessionContext, provider: str
+        self,
+        session_id: str,
+        context: UnifiedSessionContext,
+        provider: str,
+        *,
+        endpoint: Mapping[str, JsonValue] | None = None,
     ) -> None:
         if context.provider_credentials is None:
             return
         current = self._runtime.get(session_id)
-        updated = _RuntimeState(
+        updated = replace(
+            current or _RuntimeState(),
             credentials=_target_credentials(context, provider),
-            budget=None if current is None else current.budget,
-            mcp=None if current is None else current.mcp,
-            connectors=None if current is None else current.connectors,
+            context=current.context if current and current.context else lambda: context,
+            endpoint=endpoint,
         )
         self._runtime[session_id] = updated
         if stack := self._open_stack.get(session_id):
             stack[-1].runtime = updated
+
+    def _seed_endpoint(
+        self, owner: str, state: _RuntimeState, endpoint: Mapping[str, JsonValue]
+    ) -> _RuntimeState:
+        updated = replace(state, endpoint=endpoint)
+        self._runtime[owner] = updated
+        if stack := self._open_stack.get(owner):
+            stack[-1].runtime = updated
+        if (
+            closed := self._closed_calls.get(owner)
+        ) is not None and closed.runtime is state:
+            closed.runtime = updated
+        return updated
+
+    async def _relist_mcps(self, session_id: str, source_ids: AbstractSet[str]) -> bool:
+        remaining = frozenset(source_ids)
+        superseded = 0
+        while remaining:
+            worker = self._manager._sessions.worker(session_id)
+            if (
+                worker is None
+                or worker._host is None
+                or worker._runtime is None
+                or _worker_is_closed(worker)
+            ):
+                break
+            try:
+                host = worker._require_host()
+                runtime = worker._require_runtime(session_id)
+            except (LocalSessionClosedError, LocalSessionProcedureError):
+                break
+            if _runtime_is_closed(runtime):
+                break
+            try:
+                result = await host.relist_capability_sources(runtime, remaining)
+            except CapabilitySourceNotFoundError as exc:
+                next_remaining = remaining - exc.source_ids
+                if not next_remaining or next_remaining == remaining:
+                    break
+                remaining = next_remaining
+                continue
+            except LocalSessionClosedError:
+                break
+            except RuntimeError:
+                if (
+                    _runtime_is_closed(runtime)
+                    or _worker_is_closed(worker)
+                    or self._manager._sessions.worker(session_id) is not worker
+                ):
+                    break
+                raise
+            if getattr(result, "outcome", None) != "superseded":
+                break
+            superseded += 1
+            if superseded > _MAX_RELIST_SUPERSEDED_RETRIES:
+                return False
+        return True
 
     async def _move_provider(
         self, session: TargetRuntimeSession, provider: str
@@ -1849,11 +2712,12 @@ class TargetSessionStore:
         """
         session_id = session.session_id
         context = session.context
-        self._set_credentials(session_id, context, provider)
-        if (written := _written_endpoint(context, provider)) is not None:
-            self._moved_endpoints[session_id] = written
-        else:
-            self._moved_endpoints.pop(session_id, None)
+        self._set_credentials(
+            session_id,
+            context,
+            provider,
+            endpoint=_written_endpoint(context, provider) or {},
+        )
         try:
             await asyncio.to_thread(self._save_provider, session_id, provider)
         except OSError:
@@ -1899,20 +2763,40 @@ class TargetSessionStore:
         derived: Callable[[], LocalRuntimeAdapterConfig],
         context: Callable[[], UnifiedSessionContext],
         prior_runtime: _RuntimeState | None,
-        mcp: TargetSessionMCP,
+        mcp: TargetSessionMCP | None,
         connectors: TargetSessionConnectors,
+        workspace_roots: Callable[[], tuple[Path, ...]] | None = None,
+        restore_mcp: Callable[[AgentConfig | None], None] | None = None,
+        pins: TargetSessionPins | None = None,
+        hooks_ready: bool = True,
+        active_turn_id: Callable[[], str | None] = lambda: None,
+        live_running_turn_agent: Callable[
+            [], tuple[bool, tuple[str, str] | None] | None
+        ] = lambda: None,
     ) -> LocalManagerAttachment:
-        prior_genai = self._genai_spans.snapshot(session_id)
-        if stack := self._open_stack.get(session_id):
-            stack[-1].genai = prior_genai
         pushed = False
         try:
-            await asyncio.to_thread(
-                self._genai_spans.open,
-                session_id,
-                request.context.config_orchestrator.config,
-            )
             existing = self._open.get(session_id)
+            carried_running_turn_agent = (
+                _resolved_open_running_turn_agent(existing)
+                if existing is not None
+                else (
+                    prior_runtime.running_turn_agent
+                    if prior_runtime is not None
+                    else None
+                )
+            )
+            effective_prior_runtime = prior_runtime
+            if (
+                not hooks_ready
+                and effective_prior_runtime is not None
+                and effective_prior_runtime.running_turn_agent is None
+                and carried_running_turn_agent is not None
+            ):
+                effective_prior_runtime = replace(
+                    effective_prior_runtime,
+                    running_turn_agent=carried_running_turn_agent,
+                )
             open_state = _OpenState(
                 owner=(
                     existing.owner
@@ -1923,8 +2807,12 @@ class TargetSessionStore:
                 turn_limit=turn_limit,
                 context=context,
                 derived=derived,
+                pins=pins,
+                active_turn_id=active_turn_id,
+                live_running_turn_agent=live_running_turn_agent,
+                saved_running_turn_agent=[carried_running_turn_agent],
             )
-            budget_source = request.derivation.adapter_config.completion_budget
+            budget_source = request.context.completion_budget.target
             runtime_state = _RuntimeState(
                 credentials=credentials,
                 budget=(
@@ -1936,17 +2824,26 @@ class TargetSessionStore:
                 ),
                 mcp=mcp,
                 connectors=connectors,
+                derived=derived,
+                context=context,
+                workspace_roots=workspace_roots,
+                endpoint=None if prior_runtime is None else prior_runtime.endpoint,
             )
             record = _OpenRecord(
                 observations=observations,
                 open=open_state,
                 runtime=runtime_state,
-                genai=self._genai_spans.snapshot(session_id),
+                restore_mcp=restore_mcp,
+                hooks_ready=hooks_ready,
+                prior_runtime=None if hooks_ready else effective_prior_runtime,
             )
             self._observations.follow(session_id, observations, attribution)
             self._open_stack.setdefault(session_id, []).append(record)
             self._open[session_id] = open_state
-            self._runtime[session_id] = runtime_state
+            if hooks_ready or effective_prior_runtime is None:
+                self._runtime[session_id] = runtime_state
+            else:
+                self._runtime[session_id] = effective_prior_runtime
             self._cancel_deferred_unload(session_id)
             pushed = True
             return LocalSessionTransport.attach(
@@ -1955,9 +2852,76 @@ class TargetSessionStore:
         except BaseException:
             if pushed:
                 self._rollback_open_record(session_id, observations, prior_runtime)
-            else:
-                self._genai_spans.restore(session_id, prior_genai)
             raise
+
+    def _live_mcp_namespaces(self, session_id: str) -> dict[str, str]:
+        live_runtime = self._runtime.get(session_id)
+        live_mcp = None if live_runtime is None else live_runtime.mcp
+        if live_mcp is None or not live_mcp.namespaces_verified:
+            return {}
+        return live_mcp.assigned_namespaces()
+
+    async def _prepare_resumed_mcp(
+        self,
+        session_id: str,
+        *,
+        observations: TargetObservationQueue,
+        mcp: TargetSessionMCP,
+        create: bool,
+    ) -> tuple[
+        TargetSessionPins, dict[str, str], Callable[[AgentConfig | None], None] | None
+    ]:
+        pins = await TargetSessionPins.load(self._sessions / session_id, create=create)
+        saved_mcps: dict[str, str] = {}
+        if create:
+            return pins, saved_mcps, None
+
+        def restore(
+            config: AgentConfig | None, live_namespaces: Mapping[str, str] | None = None
+        ) -> None:
+            saved_mcps.update(_mcp_namespaces_from_config(config))
+            saved_pins = (
+                pins.mcp_namespaces
+                if pins.mcp_namespaces_unreadable or not live_namespaces
+                else {**live_namespaces, **pins.mcp_namespaces}
+            )
+            mcp.restore_namespaces(
+                saved_pins=saved_pins,
+                saved_mcps=saved_mcps,
+                unreadable=pins.mcp_namespaces_unreadable,
+                http_urls=_mcp_http_urls_from_config(config),
+            )
+            mcp.note_core_servers(saved_mcps.keys())
+            self._expose_mcp(session_id, observations, mcp)
+
+        if (live := self._manager._sessions.records.get(session_id)) is not None:
+            restore(live.agent_config, self._live_mcp_namespaces(session_id))
+            return pins, saved_mcps, None
+        return pins, saved_mcps, restore
+
+    def _finish_mcp_restore(self, owner: str, config: AgentConfig | None) -> None:
+        if (stack := self._open_stack.get(owner)) and (
+            restore := stack[-1].restore_mcp
+        ) is not None:
+            stack[-1].restore_mcp = None
+            restore(config)
+
+    def _expose_mcp(
+        self,
+        session_id: str,
+        observations: TargetObservationQueue,
+        mcp: TargetSessionMCP,
+    ) -> None:
+        stack = self._open_stack.get(session_id)
+        if not stack:
+            return
+        for open_record in stack:
+            if open_record.observations is observations:
+                updated = replace(open_record.runtime, mcp=mcp)
+                open_record.runtime = updated
+                if open_record is stack[-1] and open_record.hooks_ready:
+                    self._runtime[session_id] = updated
+                return
 
     def _pop_open_record(
         self, session_id: str, observations: TargetObservationQueue | None
@@ -1969,15 +2933,29 @@ class TargetSessionStore:
         if not stack:
             return True
         was_top = stack[-1].observations is observations
+        removed = [rec for rec in stack if rec.observations is observations]
         stack[:] = [rec for rec in stack if rec.observations is not observations]
         if not stack:
             self._open_stack.pop(session_id, None)
             return True
+        if (
+            removed
+            and stack[0].prior_runtime is not None
+            and stack[0].prior_runtime.running_turn_agent is None
+            and (pinned := _resolved_open_running_turn_agent(removed[-1].open))
+            is not None
+        ):
+            stack[0].prior_runtime = replace(
+                stack[0].prior_runtime, running_turn_agent=pinned
+            )
         if was_top:
             top = stack[-1]
             self._open[session_id] = top.open
-            self._runtime[session_id] = top.runtime
-            self._genai_spans.restore(session_id, top.genai)
+            self._runtime[session_id] = (
+                top.runtime
+                if top.hooks_ready or top.prior_runtime is None
+                else top.prior_runtime
+            )
         return False
 
     def _rollback_open_record(
@@ -1999,12 +2977,38 @@ class TargetSessionStore:
         else:
             self._recovery.forget(session_id)
 
+    def _mark_open_hooks_ready(
+        self,
+        session_id: str,
+        observations: TargetObservationQueue,
+        *,
+        when: bool = True,
+    ) -> None:
+        if not when:
+            return
+        stack = self._open_stack.get(session_id)
+        if not stack:
+            return
+        for open_record in stack:
+            if open_record.observations is observations:
+                open_record.hooks_ready = True
+                open_record.prior_runtime = None
+                if open_record is stack[-1]:
+                    self._runtime[session_id] = open_record.runtime
+                return
+
     def _clear_open_state(self, session_id: str) -> None:
         # Before its config goes: a Turn still running keeps exporting with it.
         self._genai_spans.forget(session_id)
-        self._open.pop(session_id, None)
+        closing = self._open.pop(session_id, None)
         if session_id not in self._manager._sessions.records:
             self._runtime.pop(session_id, None)
+        elif (
+            closing is not None
+            and (pinned := _resolved_open_running_turn_agent(closing)) is not None
+            and (rt := self._runtime.get(session_id)) is not None
+        ):
+            self._runtime[session_id] = replace(rt, running_turn_agent=pinned)
 
     async def _release_plugin_binder_if_unused(
         self, session_id: str, binder: SessionPluginBinder
@@ -2042,6 +3046,7 @@ class TargetSessionStore:
         self._transports.pop(session_id, None)
         self._titles_before_start.pop(session_id, None)
         self._archives_before_start.pop(session_id, None)
+        self._owners_before_start.pop(session_id, None)
         self._clear_open_state(session_id)
 
     async def _learn_left_turn(
@@ -2174,8 +3179,18 @@ class TargetSessionStore:
 
     async def interrupted_catalog(
         self, catalog: Sequence[CatalogSession], owner: JsonValue
-    ) -> list[CatalogSession]:
+    ) -> list[tuple[CatalogSession, str]]:
         return await self._recovery.interrupted_catalog(catalog, owner)
+
+    async def _has_interrupted_turn(self, session_id: str) -> bool:
+        left = await self._recovery.saved_left_turns(session_id, strict=True)
+        return bool(left) and not await self.is_recovery_exhausted(left)
+
+    async def saved_left_turns(self, session_id: str) -> list[tuple[str, str]]:
+        return await self._recovery.saved_left_turns(session_id)
+
+    async def is_recovery_exhausted(self, left: Sequence[tuple[str, str]]) -> bool:
+        return await self._recovery.is_exhausted(left)
 
     async def saved_running_turn(self, session_id: str) -> str | None:
         """The Turn the saved Session ran when its process stopped, else one of
@@ -2191,17 +3206,14 @@ class TargetSessionStore:
         committed after it. A move commits its folder in the journal first.
         """
         journal = self._sessions / session_id / TARGET_JOURNAL
-        signature = await asyncio.to_thread(
-            file_signature, self._sessions / session_id / _SNAPSHOT
-        )
-        snapshot, _ = await self._load_summary(session_id, signature)
-        if snapshot is None:
-            return None
-        try:
+        with _saved_hook_journal_refusals(session_id, is_subagent=False):
+            signature = await asyncio.to_thread(
+                file_signature, self._sessions / session_id / _SNAPSHOT
+            )
+            snapshot, _ = await self._load_summary(session_id, signature)
+            if snapshot is None:
+                return None
             state = await self._recovery.load_journal_state(journal, session_id)
-        except SessionControlPlaneError:
-            # Unreadable: the reopen itself refuses it.
-            state = None
         if state is not None:
             snapshot = with_committed_config(snapshot, state, binds_workdir=True)
         return snapshot.agent_config.workdir
@@ -2247,22 +3259,30 @@ class TargetSessionStore:
         record = self._manager._sessions.records.get(session_id)
         if record is not None and record.state is not None:
             return await _open_last_user_message_id(record)
-        summary = await self._snapshot_summary(session_id)
+        try:
+            summary = await self._snapshot_summary(session_id)
+        except (SessionControlPlaneError, OSError):
+            # Unreadable: the reopen itself refuses it.
+            return None
         return None if summary is None else summary.saved_message_id
 
-    def _live_active_model(self, owner: str, fallback: _OpenState) -> str | None:
-        state = self._open.get(owner, fallback)
+    def _live_active_model(
+        self, owner: str, fallback: _OpenState | None = None
+    ) -> str | None:
+        live = _live_hook_state(self, owner, fallback)
+        if live is None:
+            return None
+        context, adapter = live
         try:
-            active_model = state.context().config_orchestrator.config.get_active_model()
+            active_model = context.config_orchestrator.config.get_active_model()
             return active_model.alias or active_model.name
         except ValueError:
-            adapter = state.derived()
             return adapter.active_model_alias or adapter.active_model.model
 
     def _hook_active_model(
         self,
         owner: str,
-        open_state: _OpenState,
+        open_state: _OpenState | None,
         definition: SessionDefinition,
         *,
         is_root: bool,
@@ -2271,17 +3291,11 @@ class TargetSessionStore:
             return partial(self._live_active_model, owner, open_state)
         pinned = definition.agent_config.completion.get("model")
         if isinstance(pinned, str) and pinned:
-            return _resolve_pinned_model(
-                open_state.context().config_orchestrator.config, pinned
-            )
+            live = _live_hook_state(self, owner, open_state)
+            if live is None:
+                return pinned
+            return _resolve_pinned_model(live[0].config_orchestrator.config, pinned)
         return self._live_active_model(owner, open_state)
-
-    def _push_notice(self, owner: str, session_id: str, data: dict[str, Any]) -> None:
-        transports = self._transports.get(owner)
-        if not transports:
-            return
-        for transport in tuple(transports):
-            transport.push_notice(data, session_id=session_id)
 
     def _subagent_name(
         self,
@@ -2302,6 +3316,141 @@ class TargetSessionStore:
             return record.config_name
         return fallback
 
+    async def _ensure_resident_running_turn_agent(
+        self,
+        session_id: str,
+        resident_turn_id: str | None,
+        context: UnifiedSessionContext,
+        record: LocalSessionRecord | None,
+        pins: TargetSessionPins | None,
+    ) -> None:
+        if resident_turn_id is None:
+            return
+        record_has_hooks = (
+            record is not None
+            and record.agent_config is not None
+            and bool(record.agent_config.hooks)
+        )
+        if not (_context_has_hooks(context) or record_has_hooks):
+            return
+        open_state = getattr(self, "_open", {}).get(session_id)
+        current_pin = (
+            None if open_state is None else open_state.current_running_turn_agent()
+        )
+        if current_pin is None or current_pin[0] != resident_turn_id:
+            await self._load_and_verify_saved_running_turn_agent(session_id, pins)
+
+    async def _load_and_verify_saved_running_turn_agent(
+        self, session_id: str, pins: TargetSessionPins | None
+    ) -> None:
+        if pins is not None and pins.agent_pin_unreadable:
+            raise SessionBackendError(
+                ProtocolErrorCode.CONFLICT,
+                "Saved agent pin is unreadable; cannot recover the unfinished turn with guaranteed hook scope.",
+            )
+        running_agent, meta_unreadable = await asyncio.to_thread(
+            SessionDataStore(self._sessions / session_id).read_running_turn_agent
+        )
+        if meta_unreadable:
+            raise SessionBackendError(
+                ProtocolErrorCode.CONFLICT,
+                "Saved running-turn agent metadata is unreadable; cannot recover the unfinished turn with guaranteed hook scope.",
+            )
+        if (open_state := getattr(self, "_open", {}).get(session_id)) is not None:
+            open_state.saved_running_turn_agent[0] = running_agent
+
+    def _record_root_left_turns(
+        self, session_id: str, saved_left: Sequence[tuple[str, str]]
+    ) -> None:
+        if (open_state := self._open.get(session_id)) is None:
+            return
+        open_state.left_turn_ids.update(
+            turn_id for member_id, turn_id in saved_left if member_id == session_id
+        )
+
+    def _live_root_agent_name(
+        self, owner: str, fallback: _OpenState | None = None, turn_id: str | None = None
+    ) -> str:
+        state = _live_hook_source(self, owner, fallback)
+        if state is None:
+            return "default"
+        if isinstance(state, _OpenState):
+            effective_turn_id = (
+                turn_id if turn_id is not None else state.active_turn_id()
+            )
+            if (running := state.current_running_turn_agent()) is not None:
+                pinned_turn_id, pinned_agent = running
+                if (
+                    effective_turn_id is not None
+                    and pinned_turn_id == effective_turn_id
+                ):
+                    return pinned_agent
+            if (
+                state.pins is not None
+                and state.left_turn_ids
+                and effective_turn_id is not None
+                and effective_turn_id in state.left_turn_ids
+                and (
+                    saved_agent := _saved_pin_agent_name(
+                        state.pins, state.context().agents
+                    )
+                )
+            ):
+                return saved_agent
+        elif isinstance(state, _RuntimeState) and state.running_turn_agent is not None:
+            pinned_turn_id, pinned_agent = state.running_turn_agent
+            if turn_id is not None and pinned_turn_id == turn_id:
+                return pinned_agent
+        derived = None if state.derived is None else state.derived()
+        if (applied := getattr(derived, "active_agent", None)) is not None:
+            return applied
+        context = None if state.context is None else state.context()
+        agents = None if context is None else context.agents
+        return agents.active_agent.name if agents is not None else "default"
+
+    def _build_hook_env(
+        self,
+        *,
+        session_id: str,
+        root_id: str | None,
+        workspace: Path,
+        adapter: LocalRuntimeAdapterConfig,
+        agent_name: str | Callable[[], str],
+        turn_agent_name: Callable[[str | None], str] | None = None,
+        active_model: str | Callable[[], str | None] | None,
+    ) -> TargetHookEnv:
+        return TargetHookEnv(
+            session_id=session_id,
+            cwd=workspace,
+            is_main=root_id is None,
+            agent_name=agent_name,
+            turn_agent_name=turn_agent_name,
+            session_root=self._sessions / session_id,
+            parent_session_id=root_id,
+            active_model=active_model,
+            command_environment=adapter.command_environment,
+            shell=adapter.shell,
+            shell_env=adapter.env,
+            base_env=adapter.base_env,
+            emit_notice=persist_hook_notice,
+        )
+
+    def _root_hook_env(self, session_id: str, workspace: Path) -> TargetHookEnv | None:
+        live = _live_hook_state(self, session_id)
+        if live is None:
+            return None
+        _, adapter = live
+        live_agent = partial(self._live_root_agent_name, session_id, None)
+        return self._build_hook_env(
+            session_id=session_id,
+            root_id=None,
+            workspace=workspace,
+            adapter=adapter,
+            agent_name=live_agent,
+            turn_agent_name=live_agent,
+            active_model=partial(self._live_active_model, session_id),
+        )
+
     def _hook_registrations(
         self,
         session_id: str,
@@ -2312,54 +3461,79 @@ class TargetSessionStore:
         definition: SessionDefinition,
         binding_context: LocalSessionBindingContext | None,
     ) -> _DeclaredToolCallbacks:
-        if open_state is None:
+        if open_state is None and _live_hook_state(self, owner) is None:
             return _DECLARED_TOOLS
-        live_context = open_state.context()
-        if live_context.hooks is None or live_context.session_start_contexts is None:
-            return _DECLARED_TOOLS
-        root_agent_name = (
-            live_context.agents.active_agent.name
-            if live_context.agents is not None
-            else "default"
+        parent_id = root_id if root_id is not None and root_id != session_id else None
+        # Keep fallback only when owner is not tracked in _open/_runtime so a
+        # resumed session never retains a strong reference to the previous client.
+        fallback = (
+            None
+            if owner in self._open or owner in getattr(self, "_runtime", ())
+            else open_state
         )
-        adapter = open_state.derived()
-        return _DeclaredToolCallbacks(
-            registration
-            for _, registration in target_hook_registrations(
-                live_context.hooks,
-                env=TargetHookEnv(
-                    session_id=session_id,
-                    cwd=workspace,
-                    is_main=root_id is None,
-                    agent_name=(
-                        root_agent_name
-                        if root_id is None
-                        else self._subagent_name(
-                            session_id, binding_context, root_agent_name
+
+        def _resolve_hook(
+            reference: CapabilityBindingReference,
+        ) -> Callable[[Any], Awaitable[Any]]:
+            hook_name = unquote(reference.id.removeprefix(_HOOK_BINDING_PREFIX))
+
+            async def _dispatch(invocation: Any) -> Any:
+                live = _live_hook_state(self, owner, fallback)
+                outcomes = None
+                if live is not None:
+                    live_context, adapter = live
+                    outcomes = live_context.client_hook_outcomes
+                    if (
+                        live_context.hooks is not None
+                        and live_context.session_start_contexts is not None
+                    ):
+                        live_agent = partial(
+                            self._live_root_agent_name, owner, fallback
                         )
-                    ),
-                    session_root=self._sessions / session_id,
-                    parent_session_id=root_id,
-                    active_model=self._hook_active_model(
-                        owner, open_state, definition, is_root=root_id is None
-                    ),
-                    command_environment=adapter.command_environment,
-                    shell=adapter.shell,
-                    shell_env=adapter.env,
-                    base_env=adapter.base_env,
-                    emit_notice=make_notice_emitter(
-                        partial(self._push_notice, owner, session_id)
-                    ),
-                ),
-                session_start_contexts=live_context.session_start_contexts,
-            ).items()
-        )
+                        env = self._build_hook_env(
+                            session_id=session_id,
+                            root_id=parent_id,
+                            workspace=workspace,
+                            adapter=adapter,
+                            agent_name=(
+                                live_agent
+                                if parent_id is None
+                                else self._subagent_name(
+                                    session_id, binding_context, live_agent()
+                                )
+                            ),
+                            turn_agent_name=live_agent if parent_id is None else None,
+                            active_model=self._hook_active_model(
+                                owner, fallback, definition, is_root=parent_id is None
+                            ),
+                        )
+                        fn = resolve_target_hook_callable(
+                            invocation,
+                            hook_name,
+                            hooks=live_context.hooks,
+                            env=env,
+                            session_start_contexts=live_context.session_start_contexts,
+                            client_hooks=getattr(live_context, "client_hooks", None),
+                        )
+                        if fn is not None:
+                            return await fn(invocation)
+                if reference.id.startswith(_CLIENT_HOOK_BINDING_PREFIX):
+                    return await _make_unresolved_client_hook(reference.id, outcomes)(
+                        invocation
+                    )
+                return await _noop_hook(invocation)
+
+            return _dispatch
+
+        return _DeclaredToolCallbacks(hook_resolver=_resolve_hook)
 
     async def _bind(
         self,
         definition: SessionDefinition,
         root: LocalSessionWorkspace | None,
         binding_context: LocalSessionBindingContext | None = None,
+        *,
+        shared: bool = True,
     ) -> LocalSessionBinding:
         """The host resources of a Session the manager opens: a root, or one
         of its subagents.
@@ -2401,28 +3575,25 @@ class TargetSessionStore:
         definition = definition.with_agent_config(
             definition.agent_config.model_copy(update={"max_iterations": turn_limit})
         )
-        command_environment_mode = host_command_environment_mode()
-        executor = _HostTools(
-            workspace,
-            windows_shell=(
-                None if command_environment_mode == "unix" else command_environment_mode
-            ),
-        )
+        command_environment_mode = _command_environment_mode(open_state, root)
+        session_dir = self._sessions / session_id
         # Reported to clients, which list, follow and stop them.
         processes = BackgroundProcessToolHandler(
             TransportBackgroundProcessGateway(
                 LocalBackgroundProcessTransport(
-                    self._sessions / session_id / _PROCESSES
+                    self._sessions / session_id / _PROCESSES,
+                    default_cwd=workspace,
+                    base_env=partial(self._process_base_env, owner),
                 ),
                 wait_slice_ms=LOCAL_PROCESS_WAIT_SLICE_MS,
             ),
             report_to_clients=True,
         )
         runtime_state = self._runtime.get(owner)
-        has_credentials = (
-            runtime_state is not None and runtime_state.credentials is not None
+        self._bound[session_id] = _BoundConfig(
+            has_credentials=runtime_state is not None
+            and runtime_state.credentials is not None
         )
-        self._bound[session_id] = _BoundConfig(has_credentials=has_credentials)
         registrations = self._hook_registrations(
             session_id,
             owner,
@@ -2432,96 +3603,120 @@ class TargetSessionStore:
             definition,
             binding_context,
         )
-        credentials = self._binding_credentials(
-            definition,
-            root,
-            owner,
-            None if open_state is None else open_state.context(),
-            None if runtime_state is None else runtime_state.credentials,
-        )
+        credentials = None
+        if runtime_state is not None and runtime_state.credentials is not None:
+            # A root reloaded after an idle unload has root_id == session_id: not a subagent.
+            is_subagent = root is not None and root_id != session_id
+            pinned_provider = (
+                runtime_state.credentials.provider if is_subagent else None
+            )
+            if not is_subagent and runtime_state.endpoint is None:
+                runtime_state = self._seed_endpoint(
+                    owner, runtime_state, definition.agent_config.completion
+                )
+            credentials = target_credentials.PerProviderCredentials(
+                for_completion=_SessionCredentials(
+                    self._runtime,
+                    owner,
+                    pinned_provider,
+                    (
+                        runtime_state.endpoint
+                        if runtime_state.endpoint is not None
+                        else root.definition.agent_config.completion
+                        if is_subagent and root is not None
+                        else definition.agent_config.completion
+                    ),
+                ).for_completion
+            )
+        if shared and root_id is None:
+            self._finish_mcp_restore(owner, definition.agent_config)
         return LocalSessionBinding(
             definition=definition,
             registrations=registrations,
             runtime_builtin_tools={
-                **build_sandbox_tool_handlers(executor),
+                **self._sandbox_tool_handlers(
+                    owner, session_dir, workspace, command_environment_mode
+                ),
                 **build_background_process_tool_handlers(processes),
             },
             command_environment=_command_environment(command_environment_mode),
-            filesystem=SandboxFilesystemHandler(executor),
+            large_output=target_large_output_policy(),
+            filesystem=SessionSavedOutputs(session_dir),
             skill_host=_HostSkills(workspace),
             background_process_handler=processes,
-            provider_credentials=credentials,
+            provider_credentials=_by_completion(credentials),
             completion_metadata=lambda: self._completion_metadata(owner),
             completion_budget=_SessionBudget(self._runtime, owner),
             mcp_host=_SessionMCPHost(self._runtime, owner),
             connector_host=_SessionConnectorHost(self._runtime, owner),
         )
 
-    def _binding_credentials(
+    def _sandbox_tool_handlers(
         self,
-        definition: SessionDefinition,
-        root: LocalSessionWorkspace | None,
         owner: str,
-        context: UnifiedSessionContext | None,
-        root_credentials: _TargetCredentials | None,
-    ) -> target_credentials.ProviderCredentialProvider | None:
-        """The credential a bound Session calls its models with: its root's.
-
-        A root loaded again after an idle unload is bound with its own
-        workspace as ``root``: it is no subagent, and runs on its live
-        credential.
-        """
-        root_id = None if root is None else root.definition.session_id
-        subagent = root_id is not None and root_id != definition.session_id
-        credentials: target_credentials.ProviderCredentialProvider | None = (
-            _SessionCredentials(
-                self._runtime,
-                owner,
-                str(definition.agent_config.completion.get("type") or ""),
-                bound=root_credentials if subagent else None,
-            )
-            if root_credentials is not None
-            else None
+        session_dir: Path,
+        workspace: Path,
+        command_environment_mode: CommandEnvironmentMode,
+    ) -> dict[core_protocol.RuntimeBuiltinToolName, BuiltinToolHandler]:
+        extra_roots = partial(
+            self._extra_roots, owner, workspace, workspace.expanduser().resolve()
         )
-        if not subagent or root is None or context is None:
-            return credentials
-        return self._subagent_credentials(
-            definition.agent_config.completion,
-            definition.agent_config.compaction_completion or {},
-            _running_endpoint(
-                self._moved_endpoints.get(owner),
-                root.definition.agent_config.completion,
+        bash_env = partial(self._bash_env, owner)
+        executor = _HostTools(
+            workspace,
+            extra_roots=extra_roots,
+            windows_shell=(
+                None if command_environment_mode == "unix" else command_environment_mode
             ),
-            context,
-            credentials,
+            bash_env=bash_env,
+        )
+        return {
+            **build_sandbox_tool_handlers(executor),
+            "file_system.read_file": SandboxToolHandler(
+                "file_system.read_file",
+                _HostTools(
+                    workspace,
+                    extra_roots=extra_roots,
+                    read_roots=(saved_outputs_dir(session_dir),),
+                    bash_env=bash_env,
+                ),
+            ),
+        }
+
+    def _extra_roots(
+        self, owner: str, workspace: Path, primary: Path
+    ) -> tuple[Path, ...]:
+        runtime_state = self._runtime.get(owner)
+        if runtime_state is None or runtime_state.workspace_roots is None:
+            return ()
+        return tuple(
+            root
+            for root in runtime_state.workspace_roots()
+            if root.is_absolute() and root not in {workspace, primary}
         )
 
-    @staticmethod
-    def _subagent_credentials(
-        completion: Mapping[str, JsonValue],
-        compaction: Mapping[str, JsonValue],
-        root_completion: Mapping[str, JsonValue],
-        context: UnifiedSessionContext,
-        roots: target_credentials.ProviderCredentialProvider | None,
-    ) -> target_credentials.ProviderCredentialProvider | None:
-        """The credential a subagent calls its models with.
+    async def _bash_env(self, owner: str) -> dict[str, str]:
+        # ``_runtime`` outlives ``_open`` during resident turns after
+        # ``_clear_open_state`` and drops on ``_drop_bound_state(force=True)``.
+        runtime_state = self._runtime.get(owner)
+        if runtime_state is None or runtime_state.derived is None:
+            raise sandbox_helpers.SandboxToolError(
+                "session_not_open", f"Target Session {owner} is not open"
+            )
+        adapter = runtime_state.derived()
+        base = await asyncio.to_thread(adapter.base_env)
+        return _merge_env(base, adapter.env)
 
-        Only a Mistral completion reads it: its own model's or, for a subagent
-        saved before harness 0.1.40, the compaction model it inherited from its
-        root. So it is its root's, unless the subagent calls a Mistral
-        provider other than the one its root runs on now: then that provider's,
-        as for one spawned before its root moved to another provider. The
-        provider is looked up in the folder the Session runs in now.
-        """
-        calls = completion if completion.get("type") == "mistral" else compaction
-        if calls.get("type") != "mistral" or all(
-            calls.get(key) == root_completion.get(key) for key in _ENDPOINT_KEYS
-        ):
-            return roots
-        name = _provider_of(calls, context.config_orchestrator.config.providers)
-        if context.provider_credentials is None or name is None:
-            return None
-        return _target_credentials(context, name)
+    def _process_base_env(self, owner: str) -> dict[str, str]:
+        runtime_state = self._runtime.get(owner)
+        if runtime_state is None or runtime_state.derived is None:
+            raise BackgroundProcessOperationError(
+                "tool_execution_unavailable",
+                f"Target Session {owner} is not open",
+                retryable=False,
+            )
+        adapter = runtime_state.derived()
+        return _merge_env(adapter.base_env(), adapter.env)
 
 
 async def _turn_of_user_entry(
@@ -2577,11 +3772,150 @@ def _plugin_skill_names(binding: Any | None) -> set[str]:
     return {s.name for s in binding.materialized.resolution.skills.values()}
 
 
-def _copy_started_records(source_dir: Path, fork_dir: Path) -> None:
+def _plugin_skills(binding: Any | None) -> list[MaterializedSkillDefinition]:
+    """The skills of ``binding``'s plugins the model is offered, as a local
+    Session offers them (``_plugins._core_skills``): at their runtime path,
+    which for a foreign format is the ``SKILL.md`` resolution wrote; not one
+    its ``SKILL.md`` keeps from the model, nor one over the size the runtime's
+    skill tool loads (``without_oversized_skills``), nor one the model refuses.
+    """
+    if binding is None:
+        return []
+    skills: list[MaterializedSkillDefinition] = []
+    for skill in binding.materialized.resolution.skills.values():
+        path = plugin_skill_runtime_path(skill)
+        if (
+            not skill.model_invocable
+            or path is None
+            or _skill_size(path) > MAX_SKILL_MARKDOWN_BYTES
+        ):
+            continue
+        try:
+            skills.append(
+                MaterializedSkillDefinition(
+                    name=skill.name, description=skill.description, path=str(path)
+                )
+            )
+        except ValueError:
+            logger.warning(
+                "Dropped plugin skill %r: the target runtime refuses it",
+                skill.name,
+                exc_info=True,
+            )
+    return skills
+
+
+def _skill_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        # The skill tool reports a file it cannot read when the model loads it.
+        return 0
+
+
+def _copy_started_records(
+    source_dir: Path,
+    fork_dir: Path,
+    extra_mcp_namespaces: Mapping[str, str] | None = None,
+) -> None:
     """Give a fork what its source's start saved: its provider, pins and plugins."""
     copy_session_record(source_dir, fork_dir, _PROVIDER)
-    copy_target_pins(source_dir, fork_dir)
+    copy_target_pins(source_dir, fork_dir, extra_mcp_namespaces=extra_mcp_namespaces)
     copy_target_plugin_lock(source_dir, fork_dir)
+
+
+def _mcp_namespaces_from_config(config: AgentConfig | None) -> dict[str, str]:
+    namespaces: dict[str, str] = {}
+    for key, source in (getattr(config, "mcps", None) or {}).items():
+        if (
+            isinstance(source, McpHostSourceConfiguration)
+            and source.source_ref
+            and source.namespace
+        ):
+            namespaces[source.source_ref] = source.namespace
+        elif (
+            isinstance(source, McpHttpSourceConfiguration)
+            and (name := source.id or key)
+            and source.namespace
+        ):
+            namespaces[name] = source.namespace
+    return namespaces
+
+
+def _mcp_http_urls_from_config(config: AgentConfig | None) -> dict[str, str]:
+    return {
+        name: source.url
+        for key, source in (getattr(config, "mcps", None) or {}).items()
+        if isinstance(source, McpHttpSourceConfiguration)
+        and (name := source.id or key)
+        and source.url
+    }
+
+
+_MAX_RELIST_SUPERSEDED_RETRIES = 2
+
+
+def _runtime_is_closed(runtime: Any) -> bool:
+    return bool(runtime._closing or runtime._closed or runtime._disposing)
+
+
+def _worker_is_closed(worker: Any) -> bool:
+    return bool(worker.closing or worker.closed or worker.record.closed)
+
+
+async def _sync_resumed_mcps(
+    session: TargetRuntimeSession,
+    *,
+    mcp: TargetSessionMCP,
+    pins: TargetSessionPins,
+    saved_mcps: Mapping[str, str],
+    write_mcps: Callable[[Mapping[str, Any]], Awaitable[None]],
+) -> None:
+    session_id = session.session_id
+    session.note_core_mcps(saved_mcps.keys())
+
+    def _preserves_saved_namespaces(sources: Mapping[str, Any]) -> bool:
+        dropped = saved_mcps.keys() - sources.keys()
+        return dropped <= pins.persisted_mcp_namespaces.keys()
+
+    persist_failed = False
+
+    async def _try_persist(sources: Mapping[str, Any], label: str) -> None:
+        nonlocal persist_failed
+        try:
+            await pins.persist_mcp_namespaces(mcp.assigned_namespaces())
+        except OSError:
+            if not _preserves_saved_namespaces(sources):
+                raise
+            persist_failed = True
+            logger.warning(
+                "Could not persist %sMCP namespaces for resumed target "
+                "Session %s; keeping saved namespaces intact",
+                label,
+                session_id,
+                exc_info=True,
+            )
+
+    api_sources = mcp.api_sources()
+    await _try_persist(api_sources, "")
+    if not mcp.namespaces_verified and not pins.mcp_namespaces_unreadable:
+        mcp.restore_namespaces(
+            saved_pins=pins.mcp_namespaces, saved_mcps=saved_mcps, unreadable=False
+        )
+        api_sources = mcp.api_sources()
+        await _try_persist(api_sources, "recovered ")
+    if not pins.mcp_namespaces_unreadable:
+        await write_mcps(api_sources)
+        session.note_core_mcps(set(api_sources))
+        if persist_failed:
+            session.mark_mcp_pins_dirty()
+        return
+    core_sources = mcp.api_sources(retain=saved_mcps.keys())
+    if _preserves_saved_namespaces(core_sources):
+        await write_mcps(core_sources)
+        session.note_core_mcps(set(core_sources))
+        return
+    session.mark_mcp_dirty()
 
 
 async def _catalog_request[ResultT: SessionModel](
@@ -2696,14 +4030,17 @@ def _log_removal_failure(function: object, path: str, exc: BaseException) -> Non
 
 
 def _materialized_skills(
-    derived: SessionConfig,
+    derived: SessionConfig, plugins: Any | None
 ) -> tuple[list[MaterializedSkillDefinition], str | None]:
+    """The skills the model is offered: ``derived``'s, then ``plugins``'."""
     skills = [
         MaterializedSkillDefinition(
             name=skill.name, description=skill.description, path=skill.path
         )
         for skill in derived.core.capabilities.skills
     ]
+    seen = {skill.name for skill in skills}
+    skills.extend(s for s in _plugin_skills(plugins) if s.name not in seen)
     fingerprint = calculate_skill_catalog_fingerprint(skills) if skills else None
     return skills, fingerprint
 
@@ -2715,6 +4052,7 @@ def _agent_config(
     workdir: str,
     mcp: TargetSessionMCP | None = None,
     connectors: TargetSessionConnectors | None = None,
+    plugins: Any | None = None,
 ) -> tuple[AgentConfig, str]:
     """The Agent a Session starts with, or switches its model to, and its provider.
 
@@ -2734,7 +4072,7 @@ def _agent_config(
     config = context.config_orchestrator.config
     provider = _provider_config(context, derived)
     models = _models_on(provider, derived, _compaction_window(context, derived))
-    skills, skill_catalog_fingerprint = _materialized_skills(derived)
+    skills, skill_catalog_fingerprint = _materialized_skills(derived, plugins)
     agent = AgentConfig(
         completion=models.completion,
         # Vibe's compaction model, the agent's own unless the config names
@@ -2773,7 +4111,9 @@ def _agent_config(
         else {},
         permission_policy=PermissionPolicy.model_validate(TARGET_PERMISSION_POLICY),
         hooks=(
-            target_hook_definitions(hooks)
+            target_hook_definitions(
+                hooks, client_hooks=getattr(context, "client_hooks", None)
+            )
             if (hooks := getattr(context, "hooks", None)) is not None
             else []
         ),
@@ -3076,9 +4416,10 @@ def _route_fields(
     fields: dict[str, JsonValue] = {"model": route.model}
     if completion_type is None:
         return fields
-    if completion_type == "anthropic":
+    if completion_type in {"anthropic", "vertex_anthropic"}:
         fields["thinking"] = route.thinking
-        if route.top_p is not None:
+        # The target's Vertex AI config takes no sampling settings.
+        if route.top_p is not None and completion_type == "anthropic":
             fields["top_p"] = route.top_p
         return fields
     fields["reasoning_effort"] = route.thinking
@@ -3114,6 +4455,7 @@ def _commands(
     session.check_by_writing = commands.write_target_model
     session.write_mcps = commands.write_mcps
     session.write_connectors = commands.write_connectors
+    session.write_hooks = commands.write_hooks
     return commands
 
 
@@ -3147,7 +4489,9 @@ def _written_model(
         if plugin_provider is not None
         else None
     ) or context.plugins
-    derived_skills, derived_skill_fingerprint = _materialized_skills(derived)
+    derived_skills, derived_skill_fingerprint = _materialized_skills(
+        derived, bound_plugins
+    )
 
     def moved_models() -> _ModelFields:
         try:
@@ -3322,11 +4666,15 @@ async def _sync_context_limits(
     derived: SessionConfig,
     *,
     turn_limit: int | None,
+    plugins: Any | None,
 ) -> None:
-    """Apply the current context window, compaction threshold and turn limit on resume."""
+    """Apply the current context window, compaction threshold, turn limit and
+    skills (with ``plugins``') on resume.
+    """
     settings_ctx = derived.core.settings.context
     facts = settings_ctx.model_facts
     compaction_window = _compaction_window(context, derived)
+    current_hooks: list[Any] | None = None
     try:
         async with target_refusals(session_id, _no_active_turn):
             current = (
@@ -3336,6 +4684,7 @@ async def _sync_context_limits(
                     target_procedures.ConfigReadResponse,
                 )
             ).config
+            current_hooks = list(current.hooks)
             updates: dict[str, Any] = {
                 "completion": _with_window(
                     current.completion, facts.context_window, _input_modalities(facts)
@@ -3353,10 +4702,12 @@ async def _sync_context_limits(
                 "max_iterations": turn_limit,
             }
             if (hooks := getattr(context, "hooks", None)) is not None:
-                updates["hooks"] = target_hook_definitions(hooks)
+                updates["hooks"] = target_hook_definitions(
+                    hooks, client_hooks=getattr(context, "client_hooks", None)
+                )
             if current.builtins.skills:
                 derived_skills, derived_skill_fingerprint = _materialized_skills(
-                    derived
+                    derived, plugins
                 )
                 current_skills = [
                     (s.name, s.description, getattr(s, "path", None))
@@ -3371,7 +4722,9 @@ async def _sync_context_limits(
                     updates["skill_catalog_fingerprint"] = derived_skill_fingerprint
                     if current.builtins.subagents:
                         root = _Root(skills=derived_skills or None)
-                        updates["subagents"] = _subagent_configs(context, derived, root)
+                        updates["subagents"] = _subagent_configs(
+                            context, derived, root, plugins=plugins
+                        )
             updated = current.model_copy(update=updates)
             if updated == current:
                 return
@@ -3382,12 +4735,424 @@ async def _sync_context_limits(
                 ),
                 target_procedures.ConfigWriteResponse,
             )
-    except HarnessConfigurationRejectedError:
+    except HarnessConfigurationRejectedError as exc:
+        requested = _requested_client_hook_definitions(context)
+        installed = (
+            []
+            if current_hooks is None
+            else _installed_client_hook_definitions(current_hooks)
+        )
+        if (current_hooks is None and requested) or (
+            current_hooks is not None and installed != requested
+        ):
+            raise _client_hook_resume_conflict(requested, installed) from exc
         logger.warning(
             "Target Session %s kept its saved context limits on resume",
             session_id,
             exc_info=True,
         )
+
+
+def _requested_client_hook_definitions(context: UnifiedSessionContext) -> list[Any]:
+    client_hooks = getattr(context, "client_hooks", None)
+    hooks = getattr(context, "hooks", None)
+    if client_hooks is None or not client_hooks.specs or hooks is None:
+        return []
+    return [
+        definition
+        for definition in target_hook_definitions(hooks, client_hooks=client_hooks)
+        if definition.name.startswith("client:")
+    ]
+
+
+def _open_session_files(journal: Path) -> LocalSessionFiles:
+    policy = manager_residency_kwargs().get("residency_policy")
+    if policy is None:
+        return LocalSessionFiles(journal)
+    return LocalSessionFiles(
+        journal, resident_history_bytes=policy.resident_history_bytes
+    )
+
+
+@contextmanager
+def _saved_hook_journal_refusals(
+    member_id: str, *, is_subagent: bool
+) -> Iterator[None]:
+    """Map control-plane and filesystem read errors during saved-journal hook
+    preflight to clean client errors (fail-closed without leaking an unhandled 500).
+    """
+    try:
+        with session_refusals(member_id):
+            yield
+    except OSError as exc:
+        label = "Subagent session" if is_subagent else "Session"
+        raise SessionBackendError(
+            ProtocolErrorCode.CONFLICT,
+            f"{label} '{member_id}' has an unreadable saved journal.",
+        ) from exc
+
+
+async def _read_saved_child_conflict(
+    sessions_dir: Path,
+    child_id: str,
+    requested: Sequence[Any],
+    *,
+    state: RuntimeSessionState | None = None,
+    state_loaded: bool = False,
+) -> list[Any] | None:
+    child_journal = sessions_dir / child_id / TARGET_JOURNAL
+    with _saved_hook_journal_refusals(child_id, is_subagent=True):
+        child_snap, _ = await load_reopen_snapshot(child_journal, child_id)
+        if not state_loaded:
+            state = await load_reopen_state(child_journal, child_id)
+    if child_snap is None and state is None:
+        return None
+    return _saved_member_hook_conflict(child_snap, state, requested)
+
+
+def _raise_for_unreadable_running_child(
+    unreadable: tuple[str, UnreadableChildReason],
+) -> None:
+    child_id, reason = unreadable
+    if reason == "missing":
+        raise SessionBackendError(
+            ProtocolErrorCode.NOT_FOUND,
+            f"Subagent session '{child_id}' is missing its saved journal.",
+        )
+    if reason == "in_use":
+        raise SessionBackendError(
+            ProtocolErrorCode.CONFLICT,
+            f"Subagent session '{child_id}' is already open in another process.",
+        )
+    if reason == "lock_unreadable":
+        raise SessionBackendError(
+            ProtocolErrorCode.CONFLICT,
+            f"Subagent session '{child_id}' has an unreadable session lock.",
+        )
+    raise SessionBackendError(
+        ProtocolErrorCode.CONFLICT,
+        f"Subagent session '{child_id}' has an unreadable saved journal.",
+    )
+
+
+async def _verify_saved_children_without_root_lock(
+    sessions_dir: Path,
+    initial_child_ids: Sequence[str],
+    requested: Sequence[Any],
+    *,
+    verified_children: set[str] | None = None,
+) -> None:
+    pending = list(initial_child_ids)
+    seen = set(initial_child_ids)
+    while pending:
+        child_id = pending.pop(0)
+        child_journal = sessions_dir / child_id / TARGET_JOURNAL
+        with _saved_hook_journal_refusals(child_id, is_subagent=True):
+            child_snap, _ = await load_reopen_snapshot(child_journal, child_id)
+            state = await load_reopen_state(child_journal, child_id)
+        if child_snap is not None or state is not None:
+            if (
+                conflict := _saved_member_hook_conflict(child_snap, state, requested)
+            ) is not None:
+                raise _subagent_client_hook_resume_conflict(requested, conflict)
+        if verified_children is not None:
+            verified_children.add(child_id)
+        if state is None:
+            continue
+        for child in state.children.values():
+            if not isinstance(child, RunningChild | IdleChild | FailedChild):
+                continue
+            nested_id = str(child.session_id)
+            if nested_id not in seen:
+                seen.add(nested_id)
+                pending.append(nested_id)
+
+
+async def _first_saved_child_hook_conflict(
+    sessions_dir: Path,
+    children: Sequence[tuple[str, RuntimeSessionState | None]],
+    requested: Sequence[Any],
+    *,
+    verified_children: set[str] | None = None,
+) -> list[Any] | None:
+    for child_id, child_state in children:
+        if (
+            conflict := await _read_saved_child_conflict(
+                sessions_dir, child_id, requested, state=child_state, state_loaded=True
+            )
+        ) is not None:
+            return conflict
+        if verified_children is not None:
+            verified_children.add(child_id)
+    return None
+
+
+async def _verify_resident_and_saved_children_before_reopen(
+    manager: Any,
+    sessions_dir: Path | None,
+    session_id: str,
+    record: Any,
+    tree: Sequence[Any],
+    requested: Sequence[Any],
+    *,
+    check_saved_children: bool = True,
+    verified_children: set[str] | None = None,
+) -> None:
+    checked: set[str] = {session_id}
+    any_resident_client_hooks = bool(
+        _installed_client_hook_definitions(
+            record.agent_config.hooks if record.agent_config is not None else ()
+        )
+    )
+    for member in tree:
+        if member.session_id == session_id:
+            continue
+        checked.add(member.session_id)
+        hooks = member.agent_config.hooks if member.agent_config is not None else ()
+        installed = _installed_client_hook_definitions(hooks)
+        if installed:
+            any_resident_client_hooks = True
+        if installed != list(requested):
+            raise _subagent_client_hook_resume_conflict(requested, installed)
+    if (
+        not getattr(record, "has_children", False)
+        or sessions_dir is None
+        or (not check_saved_children and not any_resident_client_hooks)
+    ):
+        return
+    if not isinstance(manager, LocalSessionManager):
+        return
+    attachment = LocalSessionTransport.attach(manager)
+    try:
+        pending = [session_id]
+        seen = {session_id}
+        while pending:
+            parent_id = pending.pop(0)
+            for item in await _list_subagents_via_session_api(attachment, parent_id):
+                child_id = item.session.id
+                if child_id in seen:
+                    continue
+                seen.add(child_id)
+                pending.append(child_id)
+                if child_id in checked:
+                    continue
+                if (
+                    conflict := await _read_saved_child_conflict(
+                        sessions_dir, child_id, requested
+                    )
+                ) is not None:
+                    raise _subagent_client_hook_resume_conflict(requested, conflict)
+                if verified_children is not None:
+                    verified_children.add(child_id)
+    finally:
+        await attachment.close()
+
+
+async def _list_subagents_via_session_api(
+    attachment: LocalManagerAttachment, parent_id: str
+) -> list[Any]:
+    items: list[Any] = []
+    cursor: str | None = None
+    while True:
+        page_resp = await attachment.request(
+            "app_server/subagents/list",
+            target_procedures.SubagentsListParams(
+                parent_session_id=parent_id, page=ListPageRequest(cursor=cursor)
+            ),
+            target_procedures.SubagentsListResponse,
+        )
+        items.extend(page_resp.items)
+        cursor = page_resp.next_cursor
+        if cursor is None:
+            return items
+
+
+async def _verify_child_client_hooks(
+    attachment: LocalManagerAttachment, child_id: str, requested: Sequence[Any]
+) -> None:
+    try:
+        async with target_refusals(child_id, _no_active_turn):
+            current = (
+                await attachment.request(
+                    "app_server/session/config/read",
+                    target_procedures.ConfigReadParams(session_id=child_id),
+                    target_procedures.ConfigReadResponse,
+                )
+            ).config
+    except HarnessConfigurationRejectedError as exc:
+        raise _subagent_client_hook_resume_conflict(requested, ()) from exc
+    installed = _installed_client_hook_definitions(current.hooks)
+    if installed != list(requested):
+        raise _subagent_client_hook_resume_conflict(requested, installed)
+
+
+def _resident_member_has_pending_non_turn_work(sessions: Any, member: Any) -> bool:
+    worker_fn = getattr(sessions, "worker", None)
+    worker = worker_fn(member.session_id) if callable(worker_fn) else None
+    rt_fn = getattr(worker, "runtime_state", None)
+    if callable(rt_fn):
+        rt_state = rt_fn()
+        if isinstance(rt_state, RuntimeSessionState):
+            return _saved_state_has_non_turn_active_work(rt_state)
+    if member.state is not None:
+        return any(
+            proc.status == "running"
+            for proc in getattr(member.state, "background_processes", ())
+        )
+    return False
+
+
+def _saved_state_has_non_turn_active_work(state: RuntimeSessionState) -> bool:
+    """Whether a target RuntimeSessionState has pending non-turn work."""
+    return bool(
+        state.pending_actions
+        or state.pending_command is not None
+        or state.pending_inputs
+        or state.pending_session_commands
+        or state.pending_result_turns
+        or state.pending_source_receipt_keys
+        or state.pending_capability_context_messages
+        or state.event_outbox
+        or state.abandonment_outbox
+        or has_pending_child_operations(state)
+        or any(
+            isinstance(child, RunningChild | ProvisioningChild)
+            for child in state.children.values()
+        )
+        or BackgroundProcessSupervisor.needs_polling(
+            state.process_records, state.abandoned_process_starts
+        )
+        or BackgroundProcessSupervisor.pending_notifications(state.process_records)
+    )
+
+
+def _saved_state_has_active_work(state: RuntimeSessionState) -> bool:
+    """Whether a cold target RuntimeSessionState has unfinished work to resume.
+
+    Unlike ``RuntimeSessionState.has_work_to_resume()`` (which also returns
+    True for historical ``IdleChild``/``FailedChild`` entries and completed
+    ``process_records``), this checks only active or pending work so an idle
+    session that previously ran a subagent or background command can rebind
+    client hooks on cold resume.
+    """
+    return bool(
+        state.event_producer.active_turn is not None
+        or state.turns_to_drive
+        or _saved_state_has_non_turn_active_work(state)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _JournalHookName:
+    name: str
+
+
+def _journal_client_hook_ids(state: RuntimeSessionState) -> list[str]:
+    return [
+        binding.id
+        for binding in state.config.capabilities.hook_bindings
+        if binding.id.startswith("client:")
+    ]
+
+
+def _saved_member_hook_conflict(
+    snapshot: Any, state: RuntimeSessionState | None, requested: Sequence[Any]
+) -> list[Any] | None:
+    requested_names = [hook.name for hook in requested]
+    journal_ids = None if state is None else _journal_client_hook_ids(state)
+    if snapshot is None:
+        if journal_ids or requested:
+            return [_JournalHookName(bid) for bid in (journal_ids or ())]
+        return None
+    installed = _installed_client_hook_definitions(snapshot.agent_config.hooks)
+    if installed != list(requested):
+        return installed
+    if journal_ids is not None and journal_ids != requested_names:
+        return [_JournalHookName(bid) for bid in journal_ids]
+    return None
+
+
+def _record_ever_had_client_hooks(record: Any) -> bool:
+    if _record_client_hook_definitions(record):
+        return True
+    start_params = getattr(record, "start_params", None)
+    start_cfg = getattr(start_params, "agent_config", None)
+    return start_cfg is not None and bool(
+        _installed_client_hook_definitions(start_cfg.hooks)
+    )
+
+
+def _context_has_hooks(context: UnifiedSessionContext) -> bool:
+    hooks = getattr(context, "hooks", None)
+    client_hooks = getattr(context, "client_hooks", None)
+    return bool(
+        (hooks is not None and hooks.specs)
+        or (client_hooks is not None and client_hooks.specs)
+    )
+
+
+def _record_client_hook_definitions(record: Any) -> list[Any]:
+    agent_config = getattr(record, "agent_config", None)
+    hooks = agent_config.hooks if agent_config is not None else ()
+    return _installed_client_hook_definitions(hooks)
+
+
+def _installed_client_hook_definitions(hooks: Sequence[Any]) -> list[Any]:
+    return [hook for hook in hooks if hook.name.startswith("client:")]
+
+
+def _client_hook_conflict_detail(
+    requested: Sequence[Any], installed: Sequence[Any]
+) -> str:
+    names = ", ".join(hook.name for hook in (requested or installed))
+    if [h.name for h in installed] != [h.name for h in requested] and sorted(
+        h.name for h in installed
+    ) == sorted(h.name for h in requested):
+        return f"hook order differs ({names})"
+    return f"registered hooks differ ({names})"
+
+
+def _client_hook_resume_conflict(
+    requested: Sequence[Any], installed: Sequence[Any]
+) -> SessionBackendError:
+    detail = _client_hook_conflict_detail(requested, installed)
+    return SessionBackendError(
+        ProtocolErrorCode.CONFLICT,
+        "Cannot resume a session with active work when client hooks differ "
+        f"from the session's saved bindings ({detail}); interrupt or settle "
+        "the session before changing client hooks.",
+        expected=True,
+    )
+
+
+def _subagent_client_hook_resume_conflict(
+    requested: Sequence[Any], installed: Sequence[Any]
+) -> SessionBackendError:
+    detail = _client_hook_conflict_detail(requested, installed)
+    return SessionBackendError(
+        ProtocolErrorCode.CONFLICT,
+        "Cannot resume a session with existing subagents when client hooks "
+        f"differ from saved subagent bindings ({detail}); resume with the "
+        "saved hook bindings in their original order, or start a new session.",
+        expected=True,
+    )
+
+
+async def _ensure_target_resume_client_hooks(
+    attachment: LocalManagerAttachment, session_id: str, context: UnifiedSessionContext
+) -> None:
+    """Refuse resuming an active-turn target session when client hooks do not match in order."""
+    requested = _requested_client_hook_definitions(context)
+    current = (
+        await attachment.request(
+            "app_server/session/config/read",
+            target_procedures.ConfigReadParams(session_id=session_id),
+            target_procedures.ConfigReadResponse,
+        )
+    ).config
+    installed = _installed_client_hook_definitions(current.hooks)
+    if installed != requested:
+        raise _client_hook_resume_conflict(requested, installed)
 
 
 async def _run_start_steps(
@@ -3612,8 +5377,10 @@ def _with_models(agent: AgentConfig, fields: Mapping[str, JsonValue]) -> AgentCo
     return agent.model_copy(update=update)
 
 
-_ENDPOINT_KEYS = ("type", "base_url", "api_key_env_var")
-"""The ``completion`` keys that name a provider: its type, endpoint and key."""
+_ENDPOINT_KEYS = ("type", "base_url", "api_key_env_var", "project_id", "region")
+"""The ``completion`` keys that name a provider: its type, endpoint and key,
+or a Vertex AI project and region.
+"""
 
 _MODEL_KEYS = frozenset({
     "model",
@@ -3680,14 +5447,21 @@ def _endpoint(provider: ProviderConfig) -> dict[str, JsonValue]:
             completion["base_url"] = provider.api_base.rstrip("/").removesuffix("/v1")
         if provider.api_key_env_var:
             completion["api_key_env_var"] = provider.api_key_env_var
+    elif completion_type == "vertex_anthropic":
+        refusal = target_vertex_refusal(
+            provider.project_id, provider.region, provider.name
+        )
+        if refusal is not None:
+            target_unsupported(refusal)
+        # Vertex AI is called at its project's and region's endpoint, which
+        # ``api_base`` does not name: the local runtime ignores it too. The
+        # token is Google's, from the host's credential, not a key variable.
+        completion = {
+            "type": completion_type,
+            "project_id": provider.project_id,
+            "region": provider.region,
+        }
     else:
-        # Only the Mistral provider sends the credential, which carries them.
-        if provider.extra_headers or provider.env_http_headers:
-            target_unsupported(f"Extra headers (provider '{provider.name}')")
-        if not provider.api_key_env_var:
-            target_unsupported(
-                f"A provider without an API key (provider '{provider.name}')"
-            )
         completion = {
             "type": completion_type,
             "base_url": provider.api_base,
@@ -3718,30 +5492,22 @@ def _written_endpoint(
         return None
 
 
-def _running_endpoint(
-    moved: Mapping[str, JsonValue] | None, saved: Mapping[str, JsonValue]
-) -> Mapping[str, JsonValue]:
-    """The endpoint a root calls now: ``moved``, the one its last move to
-    another provider wrote; else ``saved``, the completion its workspace was
-    bound with, which only such a move leaves behind.
-    """
-    return saved if moved is None else moved
+def _matches_endpoint(
+    config: CompletionConfig, endpoint: Mapping[str, JsonValue]
+) -> bool:
+    # Every endpoint key, those ``_endpoint`` leaves out included: a Mistral
+    # provider with no endpoint or key of its own is not every Mistral one.
+    return all(
+        getattr(config, key, None) == endpoint.get(key) for key in _ENDPOINT_KEYS
+    )
 
 
-def _provider_of(
-    completion: Mapping[str, JsonValue], providers: Sequence[ProviderConfig]
-) -> str | None:
-    """The provider whose endpoint ``completion`` calls, if one does."""
-    for provider in providers:
-        try:
-            endpoint = _endpoint(provider)
-        except SessionBackendError:
-            continue
-        # Every endpoint key, those ``_endpoint`` leaves out included: a Mistral
-        # provider with no endpoint or key of its own is not every Mistral one.
-        if all(completion.get(key) == endpoint.get(key) for key in _ENDPOINT_KEYS):
-            return provider.name
-    return None
+def _matches_provider(config: CompletionConfig, provider: ProviderConfig) -> bool:
+    try:
+        endpoint = _endpoint(provider)
+    except SessionBackendError:
+        return False
+    return _matches_endpoint(config, endpoint)
 
 
 def _resolve_pinned_model(config: Any, pinned: str) -> str:
@@ -3786,6 +5552,101 @@ async def _noop_hook(invocation: Any) -> Any:
     return caps.PostAgentTurnHookAccept()
 
 
+def _unresolved_client_hook_type(
+    invocation: caps.CapabilityInvocation,
+) -> ClientHookType:
+    if isinstance(invocation, caps.PreToolCallHookInvocation):
+        return "pre_tool"
+    if isinstance(invocation, caps.PostToolCallHookInvocation):
+        return "post_tool"
+    if isinstance(invocation, caps.PreAgentTurnHookInvocation):
+        return "pre_agent"
+    if isinstance(invocation, caps.PreLlmCallHookInvocation):
+        return "pre_llm"
+    if isinstance(invocation, caps.PostLlmCallHookInvocation):
+        return "post_llm"
+    return "post_agent"
+
+
+def _make_unresolved_client_hook(
+    reference_id: str, client_hook_outcomes: ClientHookOutcomeSink | None = None
+) -> Callable[[caps.CapabilityInvocation], Awaitable[caps.CapabilityInvocationResult]]:
+    """Policy-aware stand-in for a saved ``client:*`` hook absent from live context.
+
+    Restoring an idle target Session (or replaying historical capability
+    revisions after a live ``config/write`` rebind) binds every saved hook route
+    so ``SessionRuntime.open`` can reopen and let ``_sync_context_limits``
+    rebind the active revision. If an unresolved ``client:*`` binding is ever
+    invoked at run time (or under ``tolerate_unbound=True``), honor its encoded
+    ``onError`` policy (``"allow"`` fails open, ``"block"`` or any unparseable
+    ID fails closed on strict-capable points; ``post_agent`` is non-strict in
+    Core and accepts), always logging a warning with the binding ID, hook
+    point, and effective policy and recording an ``error`` telemetry outcome
+    when reachable.
+    """
+
+    async def _unresolved_client_hook(
+        invocation: caps.CapabilityInvocation,
+    ) -> caps.CapabilityInvocationResult:
+        hook_type = _unresolved_client_hook_type(invocation)
+        binding_id = getattr(invocation, "binding_id", None) or reference_id
+        effective_policy: ClientHookErrorPolicy = (
+            "allow"
+            if hook_type == "post_agent"
+            else parse_client_hook_error_policy(binding_id)
+        )
+        if effective_policy == "allow":
+            logger.warning(
+                "Unresolved client hook binding %r invoked at %s (onError=%s); %s",
+                binding_id,
+                hook_type,
+                effective_policy,
+                "accepting non-strict hook"
+                if hook_type == "post_agent"
+                else "failing open",
+            )
+            if client_hook_outcomes is not None:
+                client_hook_outcomes.record(hook_type, "error", "allow")
+            return await _noop_hook(invocation)
+        logger.warning(
+            "Unresolved client hook binding %r invoked at %s (onError=%s); failing closed",
+            binding_id,
+            hook_type,
+            effective_policy,
+        )
+        if client_hook_outcomes is not None:
+            client_hook_outcomes.record(hook_type, "error", "block")
+        reason = [
+            core_protocol.TextContentBlock(
+                text="Client hook is not registered on the active connection"
+            )
+        ]
+        if isinstance(invocation, caps.PreToolCallHookInvocation):
+            return caps.PreToolCallHookSkip(reason=reason)
+        if isinstance(invocation, caps.PostToolCallHookInvocation):
+            result = invocation.tool_result
+            update: dict[str, Any] = {"content": [], "structured_content": None}
+            if isinstance(result, core_protocol.ToolFailureResult):
+                update["error"] = result.error.model_copy(
+                    update={
+                        "code": "hook_cleared",
+                        "message": CLEARED_POST_TOOL_ERROR,
+                        "retryable": False,
+                        "details": None,
+                    }
+                )
+            return caps.PostToolCallHookContinue(
+                tool_result=result.model_copy(update=update)
+            )
+        if isinstance(invocation, caps.PreAgentTurnHookInvocation):
+            return caps.PreAgentTurnHookSkip(reason=reason)
+        if isinstance(invocation, caps.PreLlmCallHookInvocation):
+            return caps.PreLlmCallHookSkip(reason=reason)
+        return caps.PostLlmCallHookReject(reason=reason)
+
+    return _unresolved_client_hook
+
+
 class _DeclaredToolCallbacks(CapabilityRegistrationRegistry):
     """Every tool a Session declares in ``AgentConfig.tools``, as a callback.
 
@@ -3796,6 +5657,20 @@ class _DeclaredToolCallbacks(CapabilityRegistrationRegistry):
     tool resolves here, not only the ones a Session had when it was bound.
     """
 
+    def __init__(
+        self,
+        registrations: Iterable[CapabilityRegistration] | None = None,
+        *,
+        client_hook_outcomes: ClientHookOutcomeSink | None = None,
+        hook_resolver: Callable[
+            [CapabilityBindingReference], Callable[[Any], Awaitable[Any]]
+        ]
+        | None = None,
+    ) -> None:
+        super().__init__(registrations)
+        self._client_hook_outcomes = client_hook_outcomes
+        self._hook_resolver = hook_resolver
+
     def resolve(
         self, reference: CapabilityBindingReference
     ) -> CapabilityRegistration | None:
@@ -3805,6 +5680,17 @@ class _DeclaredToolCallbacks(CapabilityRegistrationRegistry):
         if resolved is not None:
             return resolved
         if reference.id.startswith(_HOOK_BINDING_PREFIX):
+            if self._hook_resolver is not None:
+                return CallableRegistration(
+                    reference=reference, callable=self._hook_resolver(reference)
+                )
+            if reference.id.startswith(_CLIENT_HOOK_BINDING_PREFIX):
+                return CallableRegistration(
+                    reference=reference,
+                    callable=_make_unresolved_client_hook(
+                        reference.id, self._client_hook_outcomes
+                    ),
+                )
             return CallableRegistration(reference=reference, callable=_noop_hook)
         return None
 
@@ -3817,7 +5703,27 @@ _HOOK_BINDING_PREFIX = HookDefinition(
 ).binding_reference.id.removesuffix("_")
 """Where a declared hook's binding starts: ``hook:`` (see ``HookDefinition``)."""
 
+_CLIENT_HOOK_BINDING_PREFIX = HookDefinition(
+    type="pre_tool_call", name="client:_"
+).binding_reference.id.removesuffix("_")
+"""Where a client-callback hook's binding starts: fails closed instead of falling back to a no-op."""
+
 _DECLARED_TOOLS = _DeclaredToolCallbacks()
+
+
+def _command_environment_mode(
+    open_state: _OpenState | None, root: LocalSessionWorkspace | None
+) -> CommandEnvironmentMode:
+    """Resolve the host shell mode for a target Session binding."""
+    if open_state is not None:
+        match open_state.derived().command_environment:
+            case "unix" | "git_bash" | "powershell" as mode:
+                return mode
+    if root is not None:
+        match root.command_environment.mode:
+            case "unix" | "git_bash" | "powershell" as mode:
+                return mode
+    return host_command_environment_mode()
 
 
 def _command_environment(
@@ -3833,20 +5739,121 @@ def _command_environment(
             return core_protocol.PowerShellCommandEnvironment()
 
 
+_FILE_TOOL_OPERATIONS = frozenset({"read_file", "write_file", "edit"})
+
+
+def _merge_env(base: Mapping[str, str], overlay: Mapping[str, str]) -> dict[str, str]:
+    merged = dict(base)
+    if not overlay:
+        return merged
+    if names_ignore_case():
+        folded = {key.casefold() for key in overlay}
+        merged = {
+            key: value for key, value in merged.items() if key.casefold() not in folded
+        }
+    merged.update(overlay)
+    return merged
+
+
 class _HostTools:
     """Run built-in file tools and ``bash`` in one folder, as on local Sessions."""
 
-    def __init__(self, workspace: Path, *, windows_shell: str | None = None) -> None:
+    supports_outside_default_scope: ClassVar[bool] = True
+
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        bash_env: Callable[[], Awaitable[Mapping[str, str]]],
+        extra_roots: Callable[[], Sequence[Path]] | None = None,
+        read_roots: Sequence[Path] = (),
+        windows_shell: str | None = None,
+    ) -> None:
         self._workspace = workspace
+        self._extra_roots = extra_roots
+        self._read_roots = tuple(read_roots)
         self._windows_shell = windows_shell
+        self._bash_env = bash_env
+
+    def _scope_extra_roots(self, *, include_read_roots: bool) -> tuple[Path, ...]:
+        roots: list[Path] = []
+        if self._extra_roots is not None:
+            roots.extend(self._extra_roots())
+        if include_read_roots:
+            roots.extend(self._read_roots)
+        return tuple(
+            dict.fromkeys(
+                root for root in roots if root.is_absolute() and root != self._workspace
+            )
+        )
+
+    def _operation_extra_roots(self, operation: str) -> list[str]:
+        if operation not in _FILE_TOOL_OPERATIONS:
+            return []
+        return [
+            str(root)
+            for root in self._scope_extra_roots(
+                include_read_roots=operation == "read_file"
+            )
+        ]
+
+    def resolve_outside_default_scope_path(self, requested: str) -> Path:
+        return sandbox_helpers.path_policy.resolve_outside_default_scope_path(
+            self._workspace, requested
+        ).path
+
+    def is_outside_default_scope_path(self, requested: str, resolved: Path) -> bool:
+        try:
+            default_resolved = sandbox_helpers.path_policy.resolve_file_tool_path(
+                self._workspace,
+                requested,
+                extra_roots=self._scope_extra_roots(include_read_roots=True),
+            ).path
+            default_canonical = (
+                sandbox_helpers.path_policy.resolve_outside_default_scope_path(
+                    self._workspace, str(default_resolved)
+                ).path
+            )
+        except (sandbox_helpers.SandboxToolError, OSError, ValueError):
+            return True
+        return default_canonical != resolved
 
     async def execute(self, request: SandboxToolRequest) -> ToolExecutionResult:
-        payload = {**request.arguments, "workspace": str(self._workspace)}
+        payload: dict[str, Any] = {
+            **request.arguments,
+            "workspace": str(self._workspace),
+        }
+        payload.pop("extra_roots", None)
+        payload.pop("allow_outside_default_scope", None)
+        payload.pop("authorized_path", None)
         if request.operation == "bash":
             if self._windows_shell is not None:
                 payload["command_environment"] = self._windows_shell
-            response = await _target_bash_runner.run_target_bash(payload)
+            try:
+                env = await self._bash_env()
+            except sandbox_helpers.SandboxToolError as error:
+                response = sandbox_helpers.build_sandbox_tool_response(
+                    failure=sandbox_helpers.build_sandbox_tool_failure(
+                        error.code, error.message, details=error.details
+                    )
+                )
+            except Exception as error:
+                response = sandbox_helpers.build_sandbox_tool_response(
+                    failure=sandbox_helpers.build_sandbox_tool_failure(
+                        "bash_env_unavailable",
+                        f"Could not resolve bash environment: {error}",
+                    )
+                )
+            else:
+                response = await _target_bash_runner.run_target_bash(payload, env=env)
         else:
+            extra = self._operation_extra_roots(request.operation)
+            if extra:
+                payload["extra_roots"] = extra
+            if request.allow_outside_default_scope:
+                payload["allow_outside_default_scope"] = True
+                if request.authorized_path is not None:
+                    payload["authorized_path"] = request.authorized_path
             response = await asyncio.to_thread(
                 sandbox_helpers.execute,
                 request.operation,
@@ -3984,6 +5991,32 @@ class _TargetCredentials:
         await self._owner.reject(observed_revision=observed_revision, reason=reason)
 
 
+def _by_completion(
+    credentials: target_credentials.ProviderCredentialProvider
+    | target_credentials.PerProviderCredentials
+    | None,
+) -> target_credentials.PerProviderCredentials:
+    """The credential each completion sends: a ``PerProviderCredentials``
+    routes every completion itself; otherwise Vertex AI uses the app server's
+    Google token (``GOOGLE_TOKEN_CREDENTIAL``), a plain
+    ``ProviderCredentialProvider`` is sent on Mistral calls only, and the
+    others read their key variable.
+    """
+    if isinstance(credentials, target_credentials.PerProviderCredentials):
+        return credentials
+
+    def for_completion(
+        config: CompletionConfig,
+    ) -> target_credentials.ProviderCredentialProvider | None:
+        if isinstance(config, VertexAnthropicCompletionConfig):
+            return GOOGLE_TOKEN_CREDENTIAL
+        if isinstance(config, MistralCompletionConfig):
+            return credentials
+        return None
+
+    return target_credentials.PerProviderCredentials(for_completion=for_completion)
+
+
 def _target_credentials(
     context: UnifiedSessionContext, provider: str
 ) -> _TargetCredentials:
@@ -3992,9 +6025,10 @@ def _target_credentials(
     """
     assert context.provider_credentials is not None
     owner = context.provider_credentials(provider)
+    config_orchestrator = context.config_orchestrator
 
     def extra_headers() -> Mapping[str, str]:
-        providers = context.config_orchestrator.config.providers
+        providers = config_orchestrator.config.providers
         configured = next((p for p in providers if p.name == provider), None)
         if configured is None:
             return {}
@@ -4003,8 +6037,17 @@ def _target_credentials(
     return _TargetCredentials(owner, extra_headers, provider)
 
 
+def _raise_busy(busy: SessionLeaseBusy) -> Never:
+    """Refuse a Session whose lease another holder keeps, as the local runtime
+    does.
+    """
+    raise_session_backend_error(
+        HarnessSessionBusyError(busy.session_id, process_id=busy.process_id)
+    )
+
+
 class _TargetBudget:
-    """The run's ``SharedCompletionBudget`` as the target runtime's ``CompletionBudget``.
+    """The run's ``CompletionSpendBudget`` as the target runtime's ``CompletionBudget``.
 
     Each call is priced as the local runtime prices it: by the route of its
     model in the settings Vibe derived last, the agent's or the compaction
@@ -4015,7 +6058,7 @@ class _TargetBudget:
 
     def __init__(
         self,
-        shared: SharedCompletionBudget,
+        shared: CompletionSpendBudget,
         derived: Callable[[], LocalRuntimeAdapterConfig],
         declared: Callable[[], Sequence[LocalModelRoute]] = list,
     ) -> None:
@@ -4034,18 +6077,15 @@ class _TargetBudget:
     async def record(self, usage: CompletionUsage, config: CompletionConfig) -> None:
         input_tokens, output_tokens = usage.input_tokens, usage.output_tokens
         await self._shared.record(
-            RustTokenUsage(
+            CompletionTokens(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                # As the local runtime counts it: a provider's own total may
-                # add tokens, such as reasoning, that its output count leaves out.
-                total_tokens=input_tokens + output_tokens,
                 cached_input_tokens=min(usage.cache_read_tokens, input_tokens),
             ),
             self._pricing(config),
         )
 
-    def _pricing(self, config: CompletionConfig) -> CompletionPricing | None:
+    def _pricing(self, config: CompletionConfig) -> CompletionPrice | None:
         derived = self._derived()
         for route in (derived.active_model, derived.compaction_model):
             if route.model == config.model:
@@ -4063,6 +6103,12 @@ class _SessionLock:
     waiters: int = 0
 
 
+@dataclass(slots=True)
+class _LentLease:
+    writes: int = 0
+    returned: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 @dataclass(frozen=True, slots=True)
 class _OpenState:
     owner: object
@@ -4072,6 +6118,58 @@ class _OpenState:
     # its providers, credentials, hooks, and active agent.
     context: Callable[[], UnifiedSessionContext]
     derived: Callable[[], LocalRuntimeAdapterConfig]
+    pins: TargetSessionPins | None = None
+    active_turn_id: Callable[[], str | None] = lambda: None
+    live_running_turn_agent: Callable[
+        [], tuple[bool, tuple[str, str] | None] | None
+    ] = lambda: None
+    saved_running_turn_agent: list[tuple[str, str] | None] = field(
+        default_factory=lambda: [None]
+    )
+    left_turn_ids: set[str] = field(default_factory=set)
+
+    def current_running_turn_agent(self) -> tuple[str, str] | None:
+        if (live := self.live_running_turn_agent()) is not None:
+            return live[1]
+        return self.saved_running_turn_agent[0]
+
+
+def _resolved_open_running_turn_agent(open_state: _OpenState) -> tuple[str, str] | None:
+    """Resolve ``(turn_id, applied_agent)`` for an open session's running turn
+    so resident detach/reopen keeps the applied agent even without a mid-turn
+    switch or after the agent profile is removed.
+    """
+    if (running := open_state.current_running_turn_agent()) is not None:
+        return running
+    turn_id = open_state.active_turn_id()
+    if turn_id is None:
+        return None
+    if (
+        open_state.pins is not None
+        and turn_id in open_state.left_turn_ids
+        and (
+            saved_agent := _saved_pin_agent_name(
+                open_state.pins, open_state.context().agents
+            )
+        )
+    ):
+        return (turn_id, saved_agent)
+    if (applied := getattr(open_state.derived(), "active_agent", None)) is not None:
+        return (turn_id, applied)
+    agents = open_state.context().agents
+    return (turn_id, agents.active_agent.name if agents is not None else "default")
+
+
+def _saved_pin_agent_name(pins: TargetSessionPins, agents: Any) -> str | None:
+    """Resolve the agent name persisted in ``pins.json`` independently of
+    whether its profile still exists on disk (used when recovering a left turn).
+    """
+    saved_pin = pins.saved_agent_pin
+    if not saved_pin:
+        return None
+    if agents is not None and agents.is_policy_name(saved_pin):
+        return "default"
+    return saved_pin
 
 
 @dataclass(slots=True)
@@ -4083,12 +6181,51 @@ class _ClosedCalls:
     count: int = 0
 
 
+def _live_hook_source(
+    store: Any, owner: str, fallback: _OpenState | None = None
+) -> _OpenState | _RuntimeState | None:
+    stack = (getattr(store, "_open_stack", None) or {}).get(owner)
+    if stack:
+        for rec in reversed(stack):
+            if rec.hooks_ready:
+                return rec.open
+        # Every open record on the stack is an incoming resume still in
+        # preflight: keep the prior resident client's runtime visible instead of
+        # dispatching live hooks to a connection that has not passed preflight.
+        if stack[0].prior_runtime is not None:
+            return stack[0].prior_runtime
+        return fallback
+    runtime = getattr(store, "_runtime", None)
+    for source in (
+        store._open.get(owner),
+        None if runtime is None else runtime.get(owner),
+        fallback,
+    ):
+        if source is not None:
+            return source
+    return None
+
+
+def _live_hook_state(
+    store: Any, owner: str, fallback: _OpenState | None = None
+) -> tuple[UnifiedSessionContext, LocalRuntimeAdapterConfig] | None:
+    source = _live_hook_source(store, owner, fallback)
+    if source is not None and source.context is not None and source.derived is not None:
+        return source.context(), source.derived()
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _RuntimeState:
     credentials: _TargetCredentials | None = None
     budget: _TargetBudget | None = None
     mcp: TargetSessionMCP | None = None
     connectors: TargetSessionConnectors | None = None
+    derived: Callable[[], LocalRuntimeAdapterConfig] | None = None
+    context: Callable[[], UnifiedSessionContext] | None = None
+    workspace_roots: Callable[[], tuple[Path, ...]] | None = None
+    endpoint: Mapping[str, JsonValue] | None = None
+    running_turn_agent: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4104,9 +6241,11 @@ class _OpenRecord:
     observations: TargetObservationQueue
     open: _OpenState
     runtime: _RuntimeState
-    genai: _Destination | None
     transport: TargetSessionApiTransport | None = None
     plugin_session: _PluginSession | None = None
+    restore_mcp: Callable[[AgentConfig | None], None] | None = None
+    hooks_ready: bool = True
+    prior_runtime: _RuntimeState | None = None
 
 
 _COLD_SCAN_ENTRIES = 8
@@ -4196,45 +6335,17 @@ class _BoundConfig:
     has_credentials: bool
 
 
-class _SessionCredentials:
-    """The credential ``session_id`` runs on now, read at each call.
-
-    ``bound`` is the one a subagent was bound with, its root's then: once its
-    root moves to another provider, the subagent keeps calling the endpoints
-    it was given, so it keeps that provider's credential.
-    """
-
-    def __init__(
-        self,
-        store: dict[str, _RuntimeState],
-        session_id: str,
-        provider: str,
-        bound: _TargetCredentials | None = None,
-    ) -> None:
-        self._store = store
-        self._session_id = session_id
-        self._provider = provider
-        self._bound = bound
-
-    def _current(self) -> _TargetCredentials | None:
-        state = self._store.get(self._session_id)
-        current = None if state is None else state.credentials
-        bound = self._bound
-        if (
-            current is not None
-            and bound is not None
-            and current.provider != bound.provider
-        ):
-            return bound
-        return current
+@dataclass(frozen=True, slots=True)
+class _RouteCredentials:
+    _session: _SessionCredentials
+    _config: CompletionConfig
 
     async def resolve(self) -> target_credentials.ProviderCredentialResult:
-        current = self._current()
-        if current is None:
+        if (current := self._session._provider_for(self._config)) is None:
             return target_credentials.ProviderAuthRequired(
                 reason="missing",
-                provider=self._provider,
-                message=f"No credentials are configured for target Session {self._session_id}",
+                provider=completion_config_type(self._config),
+                message=f"No credentials are configured for target Session {self._session._session_id}",
             )
         return await current.resolve()
 
@@ -4244,9 +6355,73 @@ class _SessionCredentials:
         observed_revision: str,
         reason: target_credentials.ProviderRejectionReason,
     ) -> None:
-        current = self._current()
-        if current is not None:
+        if (current := self._session._provider_for(self._config)) is not None:
             await current.reject(observed_revision=observed_revision, reason=reason)
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionCredentials:
+    """Resolve the credential for each completion route ``_session_id`` calls.
+
+    A subagent pins ``_pinned_provider`` and ``_bound_endpoint`` so resume
+    resolves against the active client context and fails closed whenever that
+    provider name is absent from the live config — including after a rename,
+    since a renamed provider cannot be distinguished from a colliding provider
+    sharing the same endpoint keys (matching root Session behavior). A root
+    uses ``state.endpoint`` (seeded at bind and updated on a move), else
+    ``_bound_endpoint``.
+    """
+
+    _store: dict[str, _RuntimeState]
+    _session_id: str
+    _pinned_provider: str | None = None
+    _bound_endpoint: Mapping[str, JsonValue] | None = None
+
+    def for_completion(
+        self, config: CompletionConfig
+    ) -> target_credentials.ProviderCredentialProvider:
+        return _RouteCredentials(self, config)
+
+    def _provider_for(self, config: CompletionConfig) -> _TargetCredentials | None:
+        state = self._store.get(self._session_id)
+        if state is None or state.credentials is None:
+            return None
+        pinned = self._pinned_provider
+        own_endpoint = (
+            self._bound_endpoint
+            if pinned is not None or state.endpoint is None
+            else state.endpoint
+        )
+        context = None if state.context is None else state.context()
+        if context is None or context.provider_credentials is None:
+            return (
+                None
+                if pinned is not None and state.credentials.provider != pinned
+                else state.credentials
+            )
+        providers = context.config_orchestrator.config.providers
+        preferred = pinned if pinned is not None else state.credentials.provider
+        configured = next((p for p in providers if p.name == preferred), None)
+        matches_own = own_endpoint is not None and _matches_endpoint(
+            config, own_endpoint
+        )
+        if (
+            configured is not None and _matches_provider(config, configured)
+        ) or matches_own:
+            if configured is None and state.credentials.provider != preferred:
+                return None
+            chosen: str | None = preferred
+        else:
+            chosen = next(
+                (p.name for p in providers if _matches_provider(config, p)), None
+            )
+        if chosen is None:
+            return None
+        return (
+            state.credentials
+            if state.credentials.provider == chosen
+            else _target_credentials(context, chosen)
+        )
 
 
 class _SessionBudget:
@@ -4318,15 +6493,6 @@ class _SessionConnectorHost(MistralConnectorHost):
     ) -> Mapping[str, Mapping[str, str]] | None:
         del connector_ids
         return None
-
-
-async def _close_integrations(
-    mcp: TargetSessionMCP, connectors: TargetSessionConnectors
-) -> None:
-    try:
-        await mcp.aclose()
-    finally:
-        await connectors.aclose()
 
 
 __all__ = ["TargetSessionStore"]

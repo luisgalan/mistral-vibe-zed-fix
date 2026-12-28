@@ -7,8 +7,10 @@ mod difflib;
 mod document;
 mod entry;
 mod layout;
+mod line_rows;
 mod outline;
 mod paint;
+mod placement;
 mod preview;
 mod search_highlight;
 mod session_cursor;
@@ -21,6 +23,7 @@ pub use diff::{gutter_width, language, occurrences, render_edit_diff, DiffOccurr
 pub use difflib::{unified_diff, Hunk};
 
 pub(crate) use document::selection_slice;
+pub(crate) use line_rows::line_rows;
 pub use outline::{fold_target_at, FoldTarget, Outline};
 pub use preview::{draw_tail, Shown, Tail};
 
@@ -59,12 +62,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
     let selected = app.queue.selected.clone();
     let rewind = app.rewind.entry_id.clone();
     let raw = app.view.raw;
-    let selected_table = app
-        .selection
-        .region
-        .as_ref()
-        .and_then(|selection| selection.table_cell.as_ref())
-        .map(|selection| (selection.key.clone(), selection.head_offset()));
+    let selected_table = table_cells::SelectedCell::of(app);
     let banner = banner(app, content_w, app.view.transcript.is_empty());
     let details = layout::DetailsContext::of(app);
     let cursor = session_cursor::Cursor::of(app);
@@ -132,6 +130,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
     if let Some((total, tail)) = fitting {
         // Short content flows from the top (banner top-left), no scrollbar; the queue stays at the bottom.
         view.scroll_to_entry = None;
+        view.reveal_entry = None;
         view.sticky_prompt = None;
         view.sticky_steer = None;
         view.scroll_anchor = None;
@@ -215,6 +214,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
         top: document_top,
         height: area.height,
         width: content_w,
+        max_scroll: total.saturating_sub(area.height),
         enabled: view.sticky_prompt_enabled,
     };
     let anchored = view.scroll_anchor.take().and_then(|scroll_anchor| {
@@ -252,6 +252,18 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect, tail: u16) -> Option<i32> 
     if let Some(scroll) = landing.and_then(|index| sticky::scroll_to(&pin, index, total)) {
         view.scroll = scroll;
         view.scroll_target = scroll;
+    }
+    let entries = &content_layout.entries;
+    let revealed = (view.reveal_entry.take()).and_then(|index| {
+        entries
+            .binary_search_by_key(&index, |entry| entry.index)
+            .ok()
+    });
+    if let Some(entry) = revealed.map(|position| &entries[position]) {
+        let first = document_top.saturating_add(entry.top);
+        let rows = (first, first.saturating_add(entry.height.max(1)));
+        let scroll = (&mut view.scroll, &mut view.scroll_target);
+        session_cursor::show_rows(scroll, rows, (total, area.height, &pin));
     }
     if let Some(request) = pending_search_scroll.as_ref() {
         if let Some(scroll) = search_highlight::resolve_scroll(

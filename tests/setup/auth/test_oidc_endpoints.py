@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -10,7 +10,10 @@ import pytest
 
 from tests.app_server._helpers import setup_client
 from tests.conftest import build_test_vibe_config
-from vibe.core.tracing import setup_tracing
+from vibe.app_server._dispatch import RequestFailure
+from vibe.app_server._otel import ProcessOtel
+from vibe.app_server._setup_oidc import SetupOidcHandler
+from vibe.core.config.otel import OtelConfig
 from vibe.setup.auth import _oidc_runtime
 from vibe.setup.auth._cli_oidc_platform_credentials import (
     CliOidcPlatformCredentialProvider,
@@ -22,19 +25,56 @@ from vibe.utils.http import VibeAsyncHTTPClient
 
 
 @pytest.mark.asyncio
-async def test_oidc_mode_rejects_key_submission_without_writing(
-    monkeypatch, tokens, process_services
+async def test_oidc_header_rpc_uses_fresh_token_and_checks_destination(
+    monkeypatch, tokens
 ):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
+    handler = SetupOidcHandler()
+    response = await handler.dispatch(
+        "setup/oidc-headers",
+        {"url": "wss://api.mistral.ai/v1/audio/transcriptions/realtime"},
+    )
+    assert response.model_dump()["headers"] == {
+        "Authorization": f"Bearer {tokens.id_token.get_secret_value()}",
+        "x-external-organization-id": "org",
+    }
+    with pytest.raises(RequestFailure, match="destination"):
+        await handler.dispatch(
+            "setup/oidc-headers", {"url": "https://attacker.example"}
+        )
+
+
+@pytest.mark.asyncio
+async def test_oidc_header_rpc_sanitizes_unexpected_errors(monkeypatch, tokens):
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "oidc_headers",
+        AsyncMock(side_effect=RuntimeError("secret-token")),
+    )
+    with pytest.raises(RequestFailure) as error:
+        await SetupOidcHandler().dispatch(
+            "setup/oidc-headers", {"url": "https://api.mistral.ai"}
+        )
+    assert "secret-token" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_oidc_mode_stores_a_submitted_key(monkeypatch, tokens, process_services):
+    """A key stays a usable credential while OIDC is enabled.
+
+    The marker outranks keys only once an OIDC session is stored, so storing
+    one is as legitimate as the console custom domain's own persistence.
+    """
     client, client_transport, server_transport = await setup_client(
         process_services=process_services
     )
     try:
         with patch("vibe.app_server._setup.persist_api_key") as persist:
-            with pytest.raises(Exception, match="OIDC mode requires browser sign-in"):
-                await client.request(
-                    "setup/store-credential", {"provider": "mistral", "apiKey": "key"}
-                )
-            persist.assert_not_called()
+            persist.return_value = "completed"
+            await client.request(
+                "setup/store-credential", {"provider": "mistral", "apiKey": "key"}
+            )
+            persist.assert_called_once()
     finally:
         await client_transport.close()
         await server_transport.close()
@@ -152,7 +192,7 @@ async def test_connector_gateway_resolves_the_connection_credential_per_call(
     monkeypatch.setattr(adapter, "_harness_connector_selection", lambda value: value)
     with patch.object(adapter, "HarnessConnectorGatewayClient") as gateway:
         adapter._configure_host_connectors(host, context, MagicMock(), MagicMock())
-        host.configure_connectors.call_args.args[2]()
+        host.configure_connectors.call_args.args[2](lambda: None)
     resolve = gateway.call_args.kwargs["headers_resolver"]
     headers = await resolve("https://api.mistral.ai/v1/connectors-gateway/c/mcp")
     assert headers["Authorization"] == f"Bearer {tokens.id_token.get_secret_value()}"
@@ -179,25 +219,52 @@ async def test_connector_gateway_resolves_the_connection_credential_per_call(
     assert gateway.call_args.kwargs["api_key"] == ""
 
 
-def test_setup_tracing_selects_oidc_transport_only_for_managed_auth(
-    monkeypatch, tokens
-):
-    config = build_test_vibe_config(enable_telemetry=True, enable_otel=True)
-    with (
-        patch(
-            "opentelemetry.exporter.otlp.proto.http.trace_exporter.OTLPSpanExporter"
-        ) as exporter,
-        patch("opentelemetry.trace.set_tracer_provider"),
-    ):
-        setup_tracing(config)
-    assert isinstance(exporter.call_args.kwargs["_transport"], OidcOTelTransport)
-    assert exporter.call_args.kwargs.get("headers") in (None, {})
-    config = config.model_copy(update={"otel_endpoint": "https://customer.example"})
-    with (
-        patch(
-            "opentelemetry.exporter.otlp.proto.http.trace_exporter.OTLPSpanExporter"
-        ) as exporter,
-        patch("opentelemetry.trace.set_tracer_provider"),
-    ):
-        setup_tracing(config)
-    assert "_transport" not in exporter.call_args.kwargs
+def test_process_otel_selects_oidc_transport_only_for_managed_auth(monkeypatch, tokens):
+    from types import SimpleNamespace
+
+    import requests
+
+    oidc_urls: list[str] = []
+    http_reqs: list[tuple[str | None, dict[str, str]]] = []
+
+    def fake_oidc(_self, _method, url, **_kwargs):
+        oidc_urls.append(url)
+        return SimpleNamespace(status_code=200, reason="OK")
+
+    def fake_send(_self, prepared, **_kwargs):
+        http_reqs.append((
+            prepared.url,
+            {k.lower(): v for k, v in prepared.headers.items()},
+        ))
+        resp = requests.Response()
+        resp.status_code, resp._content = 200, b""
+        return resp
+
+    monkeypatch.setattr(OidcOTelTransport, "request", fake_oidc)
+    monkeypatch.setattr(requests.Session, "send", fake_send)
+
+    managed = ProcessOtel()
+    try:
+        managed.configure(OtelConfig(enable_otel=True))
+        assert (facade := managed.facade) is not None
+        with facade.operation("chat", span_name="managed"):
+            pass
+    finally:
+        managed.shutdown()
+    assert oidc_urls == ["https://api.mistral.ai/telemetry/v1/traces"]
+    assert http_reqs == []
+
+    custom = ProcessOtel()
+    try:
+        custom.configure(
+            OtelConfig(enable_otel=True, otel_endpoint="https://customer.example")
+        )
+        assert (facade := custom.facade) is not None
+        with facade.operation("chat", span_name="custom"):
+            pass
+    finally:
+        custom.shutdown()
+    assert len(oidc_urls) == 1
+    assert len(http_reqs) == 1
+    assert http_reqs[0][0] == "https://customer.example/v1/traces"
+    assert "authorization" not in http_reqs[0][1]

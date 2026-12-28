@@ -33,6 +33,7 @@ from .common import (
     UnknownValue,
     Uri,
 )
+from .configuration import HookType
 from .content import ContentBlock, TextContentBlock, refuse_unsupported_blocks
 
 type FileChangeStatus = Literal["proposed", "approved", "denied", "applied", "failed"]
@@ -55,13 +56,18 @@ type AppToolCallCheckpointKind = Annotated[
 """Experimental: a minor release may change or remove it. An app's call of a plugin tool, outside
 the model's calls, writes it; its `details` hold `origin` (`"app"`), `tool`, `call_id`,
 `arguments`, `is_error`, and the call's result as `content`, `structured_content` and
-`error_message`. `arguments` are the ones the tool ran with, which a `pre_tool_call` hook can
-change, not the ones the app sent; when the call ended before the tool ran, because a hook skipped
-or failed it or the Session refused what a hook left, they are the ones the app sent. An entry a
-release before the result wrote holds the first five
-keys only, so read each of the other three as absent. A result too large for one session event is
-left out: the entry then holds `is_error` and an `error_message` that gives its size. The model
-does not see the call."""
+`error_message`, with `error_code`, the code of a failed call's error (`tool_skipped` when a
+`pre_tool_call` hook skipped it with a reason) or `null` for a success. `arguments` are the ones
+the tool ran with, which a `pre_tool_call` hook can change, not the ones the app sent; when the
+call ended before the tool ran, because a hook skipped or failed it or the Session refused what a
+hook left, they are the ones the app sent. An entry a release before the result wrote holds the
+first five keys only, so read `content`, `structured_content` and `error_message` as absent; an
+entry written by an agent on a release before `error_code` was added has none. A result too large
+for one session event is left out, and so are the arguments when they alone are too large: the
+entry then holds `is_error`, and an `error_message` that says what was left out and gives the
+size. A call that failed keeps its own `error_code`, and its own message before that note unless
+the message is what is too large; a call that succeeded gets `tool_result_too_large_for_history`.
+The model does not see the call."""
 type OutboundsChangeCheckpointKind = Annotated[
     Literal["outbounds_change"], Field(json_schema_extra=EXPERIMENTAL)
 ]
@@ -69,12 +75,16 @@ type OutboundsChangeCheckpointKind = Annotated[
 sends its events to writes it; its `details` hold `sessionId`, the Session that wrote it, and
 `held`, the outbounds it holds from then on, in order: each `{"declaredId"}`, an outbound its
 agent declares, or `{"form"}`, the worker form of one of its own."""
+type HookRunCheckpointKind = Annotated[Literal["hook_run"], Field(json_schema_extra=EXPERIMENTAL)]
+"""Experimental: a minor release may change or remove it. A Hook that ran writes it; its `details`
+are a `HookRunDetails`. The model does not see it."""
 type CheckpointKind = (
     Literal["compaction", "rollback", "resume", "custom", "model_change"]
     | RelocationCheckpointKind
     | PluginsChangeCheckpointKind
     | AppToolCallCheckpointKind
     | OutboundsChangeCheckpointKind
+    | HookRunCheckpointKind
 )
 type HistoryEntryType = Annotated[
     Literal[
@@ -192,6 +202,11 @@ type OutcomeCause = Literal["failure", "skipped", "retry", "rejected", "steer", 
 
 
 class Outcome(SessionModel):
+    """A discarded entry and its cause. The CLI Runtime and the Target Runtime mark a user
+    message discarded, with cause ``"skipped"``, ``"interrupt"`` or ``"failure"``, when no model
+    call read it. On the Target Runtime, a message that a ``pre_agent_turn`` hook holds stays
+    open until the hook passes it on, or the Turn ends first and discards it."""
+
     type: Literal["discarded"] | UnknownValue = "discarded"
     cause: OutcomeCause | UnknownValue | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -408,6 +423,36 @@ class CheckpointHistoryEntry(HistoryEntryBase):
     details: JsonValue = None
 
 
+type HookRunOutcome = Annotated[
+    Literal["continue", "skip", "accept", "retry", "reject", "failed"],
+    Field(json_schema_extra=EXPERIMENTAL),
+]
+
+
+class HookRunDetails(SessionModel):
+    """The ``details`` of a ``hook_run`` checkpoint.
+
+    This model is experimental: a minor release can change it without a compatibility path.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    hook: str | None
+    """The Hook's binding id, or null when the Hooks of the point failed before any ran."""
+    point: HookType | UnknownValue
+    """The hook point it ran at."""
+    outcome: HookRunOutcome | UnknownValue
+    """What the Hook decided, or ``"failed"``."""
+    reason: str | None = None
+    """The text of a skip or reject, cut to 2000 characters."""
+    error: ProtocolError | None = None
+    """Why the Hook failed."""
+    tool_call_id: ToolCallId | None = None
+    """The tool call a tool call Hook ran for."""
+    duration_ms: Annotated[int, Field(ge=0)] | None = None
+    """How long the Hook ran, in milliseconds."""
+
+
 class ErrorHistoryEntry(HistoryEntryBase):
     type: Literal["error"] = "error"
     error: ProtocolError
@@ -428,11 +473,14 @@ class EncryptedHistoryEntry(HistoryEntryMetadata):
     ``index``, which the control plane assigns. A few fields stay in plain text so that the control
     plane can order, filter and route entries: the id, ``index``, ``turn_id``,
     ``generation_status`` and timestamps, the entry's ``type`` as ``entry_type``, and its ``role``,
-    ``tool_call_id`` and tool ``name`` when it has them. Every other field, ``annotations``
-    included, is only in ``encrypted``.
+    ``tool_call_id``, tool ``name`` and ``outcome`` when it has them. Every other field,
+    ``annotations`` included, is only in ``encrypted``.
 
     The plain-text fields repeat the sealed ones. The control plane updates ``index``,
     ``generation_status`` and ``updated_at``, so a client reads these three from the plain text.
+    It also sets ``outcome`` on a user message its worker sealed while a ``pre_agent_turn`` hook
+    held it, when the worker can no longer complete it, so a client reads ``outcome`` from the
+    plain text when it is set.
 
     This model is experimental: a minor release can change it without a compatibility path.
     """
@@ -450,6 +498,8 @@ class EncryptedHistoryEntry(HistoryEntryMetadata):
     """The ``tool_call_id`` of a sealed tool call or tool result entry."""
     name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     """The tool ``name`` of a sealed tool call or tool result entry."""
+    outcome: Outcome | None = Field(default=None, exclude_if=lambda value: value is None)
+    """The ``outcome`` of a sealed entry that has one, such as a discarded user message."""
     encrypted: EncryptedValue
 
 

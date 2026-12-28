@@ -33,9 +33,11 @@ mod contract;
 pub(crate) mod testing;
 pub(crate) use checkpoint::Checkpoint;
 #[allow(unused_imports)]
-pub(crate) use checkpoint::checkpoint_requires_newer_reader;
-#[allow(unused_imports)]
 pub(crate) use checkpoint::decode_checkpoint;
+#[allow(unused_imports)]
+pub(crate) use checkpoint::{
+    checkpoint_requires_newer_reader, checkpoint_requires_newer_reader_from,
+};
 pub(crate) use config::HarnessConfig;
 pub(crate) use conversation::{ConversationCut, ConversationSeed, SpawnContext};
 pub(crate) use error::RestoreError;
@@ -54,7 +56,9 @@ pub(crate) use features::large_output::hard_limited_tool_result;
 // The results Core gives a tool call a Hook skipped or whose Hook failed. A Runtime that runs a
 // tool call of its own, outside the Turns, answers it as Core answers the model's call.
 #[cfg(feature = "python-binding")]
-pub(crate) use hooks::{hook_failure_tool_result, skipped_tool_result};
+pub(crate) use hooks::{
+    hook_failure_tool_result, post_tool_call_result_inconsistency, skipped_tool_result,
+};
 // Under test, the `testing` list below re-exports it.
 #[cfg(all(feature = "python-binding", not(test)))]
 pub(crate) use hooks::HookToolKey;
@@ -82,14 +86,14 @@ pub(crate) use testing::{
     HookToolKey, HookToolTarget, ImageCostRule, ImageDeliveryMode, ImageDeliverySettings,
     InputModality, ModelFacts, ModelInputUpdate, ModelMessageUpdate, ModelToolCatalogUpdate,
     Notification, NotificationLevel, NotificationSource, PendingActionInspection,
-    PendingCompletionPurpose, PendingLifecycleHook, PreAgentTurnOutput, PreToolCallOutput,
-    ProcessTerminalStatus, ProgramExecution, ProgrammaticToolSettings, ProtocolError,
-    ProvidedToolCall, ProvidedToolDefinition, ProvidedToolExposure, ReasoningContent,
-    RuntimeBuiltinToolCall, RuntimeBuiltinToolName, SessionStatus, SkillDefinition,
-    StateInspection, StoredMessageSource, StructuredContent, SubagentMode, TokenUsage,
-    ToolArguments, ToolBatch, ToolCall, ToolContext, ToolDefinition, ToolExecution,
-    ToolExecutionState, ToolGroupDefinition, ToolGroupMetadata, ToolOrigin, ToolOutcome,
-    ToolResult, ToolSettings, ToolTarget, Turn, TurnOutcome, TurnSettings, UserMessageMode,
+    PendingLifecycleHook, PreAgentTurnOutput, PreToolCallOutput, ProcessTerminalStatus,
+    ProgramExecution, ProgrammaticToolSettings, ProtocolError, ProvidedToolCall,
+    ProvidedToolDefinition, ProvidedToolExposure, ReasoningContent, RuntimeBuiltinToolCall,
+    RuntimeBuiltinToolName, SessionStatus, SkillDefinition, StateInspection, StoredMessageSource,
+    StructuredContent, SubagentMode, TokenUsage, ToolArguments, ToolBatch, ToolCall, ToolContext,
+    ToolDefinition, ToolExecution, ToolExecutionState, ToolGroupDefinition, ToolGroupMetadata,
+    ToolOrigin, ToolOutcome, ToolResult, ToolSettings, ToolTarget, Turn, TurnOutcome, TurnSettings,
+    UserMessageMode,
 };
 
 use std::sync::Arc;
@@ -375,7 +379,9 @@ fn carried_measurements(
         measured
     };
     let context = &next.settings.context;
-    if context.model_facts != current.model_facts {
+    // A new image limit alone is no model switch: the context the Session carries
+    // still fits as it did.
+    if context.model_facts.without_image_limit() != current.model_facts.without_image_limit() {
         validate_model_switch(next, next_tools, messages, measurements)?;
     } else if context.compaction_model_window != current.compaction_model_window {
         validate_compaction_window_switch(next, next_tools, messages, measurements)?;
@@ -531,6 +537,11 @@ fn tool_catalog_source_changed(current: &HarnessConfig, next: &HarnessConfig) ->
         || current.settings.tools.bash != next.settings.tools.bash
         || current
             .settings
+            .tools
+            .subagents
+            .changes_tool_catalog(&next.settings.tools.subagents)
+        || current
+            .settings
             .prompts
             .tool_text_changed(&next.settings.prompts)
         || current.capabilities.tool_groups != next.capabilities.tool_groups
@@ -624,9 +635,6 @@ pub(crate) fn advance_in_place(
     command: HarnessCommand,
     determinism: DeterminismContext,
 ) -> Result<Transition, CoreError> {
-    // Every program evaluation of this command shares one deadline, counted
-    // from here.
-    let _clock = crate::core::features::programmatic_tool_calling::ApplyClock::start();
     let Outcome {
         actions,
         observations,
@@ -914,6 +922,61 @@ mod tests {
                     .results_wake_guidance
             )
         );
+    }
+
+    #[test]
+    fn reconfigure_adopts_updated_subagent_limits_in_prompt_and_tool_catalog() {
+        let mut initial = config();
+        initial.settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 2,
+            "max_depth": 1,
+            "current_depth": 0,
+        }))
+        .unwrap();
+        let state = advance(
+            initial_state(initial).unwrap(),
+            user_message("hello", UserMessageMode::Queue),
+        )
+        .unwrap()
+        .state;
+        let mut settings = state.config().settings.clone();
+        settings.tools.subagents = serde_json::from_value(json!({
+            "mode": "enabled",
+            "concurrent_child_turn_limit": 6,
+            "max_depth": 2,
+            "current_depth": 0,
+        }))
+        .unwrap();
+
+        let state = reconfigure(
+            state,
+            HarnessConfigUpdate {
+                settings: Some(settings),
+                ..HarnessConfigUpdate::default()
+            },
+        )
+        .unwrap();
+
+        let system = message_text(&state.context.messages()[0]);
+        assert!(system.contains("Limit on concurrent subagents in this Session Tree: 6."));
+        assert!(system.contains(
+            "Subagent depth limit below '/root': 2. Subagents at depth 2 below '/root' cannot start subagents of their own."
+        ));
+        assert!(!system.contains("Limit on concurrent subagents in this Session Tree: 2."));
+        let spawn_details =
+            state
+                .resolved_tools()
+                .search(crate::core::features::tool_discovery::SearchRequest {
+                    mode: crate::core::features::tool_discovery::SearchMode::Details,
+                    functions: vec!["agents.spawn".to_string()],
+                    ..Default::default()
+                });
+        assert!(spawn_details.contains("Limit on concurrent subagents in this Session Tree: 6."));
+        assert!(spawn_details.contains(
+            "Subagent depth limit below '/root': 2. Subagents at depth 2 below '/root' cannot start subagents of their own."
+        ));
+        assert!(!spawn_details.contains("Limit on concurrent subagents in this Session Tree: 2."));
     }
 
     #[test]

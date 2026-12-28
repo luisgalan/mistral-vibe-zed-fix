@@ -25,6 +25,7 @@ pub fn press(app: &mut App, at: (u16, u16), pane: Option<(MouseTarget, Rect)>) {
         edge_scroll: 0,
         scroll_target: ScrollTarget::None,
         table_cell: None,
+        lines: None,
         text: String::new(),
     });
     let point = region::get(app, RegionId::Screen).point(at, ScrollTarget::None);
@@ -32,6 +33,7 @@ pub fn press(app: &mut App, at: (u16, u16), pane: Option<(MouseTarget, Rect)>) {
         selection.anchor = point;
         selection.head = point;
     }
+    super::paragraph::update(app);
 }
 
 /// Whether a press at `at` can start a screen selection: on the frame, off its structure.
@@ -79,6 +81,17 @@ fn scroll(app: &App, target: MouseTarget, area: Rect) -> usize {
         MouseTarget::Config if area != app.config_screen.search.area => {
             app.config_screen.list.scroll()
         }
+        MouseTarget::ConfigDetails => app.config_screen.details.scroll,
+        MouseTarget::ConfigEditor => {
+            let Some(edit) = app.config_screen.edit.as_ref() else {
+                return 0;
+            };
+            // A choice list scrolls its highlight; a locked value box scrolls its text.
+            match edit.field.writable && !crate::config_edit::choices(&edit.field).is_empty() {
+                true => edit.list.scroll(),
+                false => edit.scroll,
+            }
+        }
         _ => 0,
     }
 }
@@ -93,6 +106,21 @@ pub fn keep_pane(app: &mut App) {
     }
     app.view.screen_selection_pane = None;
     // A drag cut short ends without a click on the target under it.
+    if dragging(app) {
+        crate::mouse::release_clicks_nothing(app);
+    }
+    crate::selection::clear_region(app, RegionId::Screen);
+}
+
+/// Drop a screen selection over the details pane whose shown item changed under it.
+pub fn clear_details_pane(app: &mut App) {
+    let Some((target, _)) = app.view.screen_selection_pane else {
+        return;
+    };
+    if target != MouseTarget::ConfigDetails {
+        return;
+    }
+    app.view.screen_selection_pane = None;
     if dragging(app) {
         crate::mouse::release_clicks_nothing(app);
     }

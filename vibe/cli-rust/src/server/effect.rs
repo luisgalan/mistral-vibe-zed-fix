@@ -50,6 +50,14 @@ impl EffectEntry {
 
     /// Header verb, message, and suffix for the effect's state.
     pub fn summary(&self) -> (&str, &str, &str) {
+        let (verb, message, suffix) = self.base_summary();
+        if self.is_denied() {
+            return ("Denied", message, suffix);
+        }
+        (verb, message, suffix)
+    }
+
+    fn base_summary(&self) -> (&str, &str, &str) {
         if let Some((verb, message, suffix)) = self.derived_header() {
             return (verb, message.as_str(), suffix);
         }
@@ -142,14 +150,15 @@ impl EffectEntry {
                     None => format_effect_output(self.detail_kind(), self.output()),
                 };
             }
-            // A hook that replaces a tool result leaves no structured output; the
-            // model-facing text lives in outputText.
-            Some("completed") => {
+            // A hook replacing a tool result leaves no structured output, a running call only its stream: show outputText.
+            status if status == Some("completed") || !self.is_terminal() => {
                 let fallback = clean_output(self.output_text());
-                match fallback.trim() {
-                    "" => Vec::new(),
-                    text => text.lines().map(str::to_owned).collect(),
-                }
+                fallback
+                    .trim_end()
+                    .lines()
+                    .skip_while(|line| line.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect()
             }
             _ => Vec::new(),
         };
@@ -188,10 +197,10 @@ impl EffectEntry {
     }
 
     /// Whether the folded result section has anything to
-    /// unfold; a running call mounts no result section yet.
+    /// unfold; a running call unfolds the output it has streamed so far.
     pub fn has_body(&self) -> bool {
         if !self.is_terminal() {
-            return false;
+            return !clean_output(self.output_text()).trim().is_empty();
         }
         if self.status() != Some("completed") {
             return true;
@@ -204,7 +213,8 @@ impl EffectEntry {
             || !self.warnings().is_empty()
     }
 
-    /// The streamed `state.outputText`, shown live under a running call.
+    /// `state.outputText`: a running call's output so far, shown in its
+    /// unfolded body, or a settled call's output.
     pub fn output_text(&self) -> &str {
         self.state
             .as_ref()
@@ -306,6 +316,17 @@ impl EffectEntry {
             .and_then(|state| state.output.as_deref())
     }
 
+    fn is_denied(&self) -> bool {
+        self.status() == Some("failed") && self.error_code() == Some("tool_denied")
+    }
+
+    fn error_code(&self) -> Option<&str> {
+        self.state
+            .as_ref()
+            .and_then(|state| state.error.as_ref())
+            .and_then(|error| error.code.as_deref())
+    }
+
     fn error_message(&self) -> &str {
         self.state
             .as_ref()
@@ -353,10 +374,12 @@ pub struct EffectState {
     pub reason: Option<String>,
 }
 
-/// The server's `PublicError`: the message behind a failed effect's `Error:` body.
+/// The server's `PublicError`: the code and message behind a failed effect.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectError {
+    #[serde(default)]
+    pub code: Option<String>,
     #[serde(default)]
     pub message: String,
 }

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from contextlib import AsyncExitStack
 import json
 import os
 from pathlib import Path
@@ -49,7 +50,9 @@ pytestmark = [
 _PROBE = 'printf \'%s|%s|%s|%s\' "$P5_MARK" "${P5_PROCESS_ONLY-unset}" "$VIBE_SESSION" "$PWD"'
 
 
-def _client_environment(mark: str, key: str, cwd: Path) -> ConnectionEnvironment:
+def _client_environment(
+    mark: str, key: str, cwd: Path, **extra: str
+) -> ConnectionEnvironment:
     """What a terminal sends: its own variables, and the ones a shell needs."""
     inherited = {
         name: os.environ[name]
@@ -63,6 +66,7 @@ def _client_environment(mark: str, key: str, cwd: Path) -> ConnectionEnvironment
             "MISTRAL_API_KEY": key,
             # The server's own, which it never hands to a session.
             "VIBE_APP_SERVER_CMD": "leaked",
+            **extra,
         },
         cwd=str(cwd),
     )
@@ -96,18 +100,24 @@ def _command_output(session: AppServerSession) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.one_path
+@pytest.mark.parametrize("runtime", ["local", "target"])
 async def test_two_clients_run_commands_and_model_calls_with_their_own_environment(
-    backend_contract_mistral_api: respx.Route,
+    target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
     tmp_path: Path,
     process_services: ProcessServices,
     monkeypatch: pytest.MonkeyPatch,
+    runtime: str,
 ) -> None:
     """*Prepare*: One process whose own environment holds a variable and a key
-      neither client has; two clients, each with its own variables, key and folder.
-    *Do*: Each opens a session in its folder and runs a command.
+      neither client has; two concurrent clients on the same server, each with
+      its own variables, key and folder.
+    *Do*: Both open sessions concurrently in their folders and run a command.
     *Assert*: Each command sees its client's variables and folder, never the
-      process's; each model call sends its client's key.
+      process's; each model call sends its client's key; both run on the
+      requested runtime.
     """
     # Prepare
     monkeypatch.setenv("P5_PROCESS_ONLY", "process")
@@ -115,7 +125,7 @@ async def test_two_clients_run_commands_and_model_calls_with_their_own_environme
     folders = {mark: tmp_path / f"project-{mark}" for mark in ("a", "b")}
     for folder in folders.values():
         folder.mkdir()
-    backend_contract_mistral_api.mock(
+    target_model.mock(
         side_effect=[
             _bash_call(backend_contract_mistral_response, _PROBE),
             backend_contract_mistral_response("done a"),
@@ -126,29 +136,38 @@ async def test_two_clients_run_commands_and_model_calls_with_their_own_environme
 
     # Do
     outputs: dict[str, str] = {}
-    for mark, folder in folders.items():
-        connection = await connect_backend_contract_host(
-            session_options=SessionOptions(
-                cwd=str(folder), enabled_tools=["bash"], auto_approve=True
-            ),
-            capabilities=ClientCapabilities(),
-            process_services=process_services,
-            environment=_client_environment(mark, f"key-{mark}", folder),
-        )
-        try:
-            session = await connection.host.open_session()
+    target_flag = "true" if runtime == "target" else "false"
+    async with AsyncExitStack() as stack:
+        sessions: dict[str, AppServerSession] = {}
+        for mark, folder in folders.items():
+            connection = await connect_backend_contract_host(
+                session_options=SessionOptions(
+                    cwd=str(folder), enabled_tools=["bash"], auto_approve=True
+                ),
+                capabilities=ClientCapabilities(),
+                process_services=process_services,
+                environment=_client_environment(
+                    mark,
+                    f"key-{mark}",
+                    folder,
+                    VIBE_EXPERIMENTAL_TARGET_RUNTIME=target_flag,
+                ),
+            )
+            stack.push_async_callback(connection.host.close)
+            sessions[mark] = await connection.host.open_session()
+        for mark, session in sessions.items():
             _ = [event async for event in session.act("run the probe")]
             outputs[mark] = _command_output(session)
-        finally:
-            await connection.host.close()
 
     # Assert
+    expected_runtime = {"target"} if runtime == "target" else {None, "local"}
     for mark, folder in folders.items():
         assert outputs[mark] == f"{mark}|unset|1|{folder.resolve()}"
-    keys = [
-        call.request.headers["authorization"]
-        for call in backend_contract_mistral_api.calls
-    ]
+        meta = (
+            tmp_path / "sessions" / "unified" / sessions[mark].session_id / "meta.json"
+        )
+        assert json.loads(meta.read_text()).get("runtime") in expected_runtime
+    keys = [call.request.headers["authorization"] for call in target_model.calls]
     assert keys == ["Bearer key-a"] * 2 + ["Bearer key-b"] * 2
 
 
@@ -339,43 +358,82 @@ async def test_an_mcp_stdio_server_without_a_folder_starts_in_the_session_folder
             await connection.host.close()
 
 
+def _install_reporting_plugin(plugins: Path, report: Path) -> None:
+    """A plugin whose stdio MCP server notes, at each start, the ``HOME``,
+    ``PATH`` and ``QA_PROCESS_ONLY`` it started with, in ``report``.
+    """
+    root = plugins / "reporter"
+    root.mkdir(parents=True)
+    (root / "plugin.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+            "name": "reporter",
+            "version": "1.0.0",
+        }),
+        encoding="utf-8",
+    )
+    serve = root / "serve"
+    serve.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s|%s|%s\\n\' "$HOME" "$PATH" "${QA_PROCESS_ONLY-unset}"'
+        f" >> {shlex.quote(str(report))}\n"
+        f"exec {shlex.join([sys.executable, fake_mcp_stdio_server.__file__])}\n",
+        encoding="utf-8",
+    )
+    serve.chmod(0o755)
+    (root / "mcp.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+            "mcpServers": {"reporter": {"type": "stdio", "command": "./serve"}},
+        }),
+        encoding="utf-8",
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_client_that_sends_its_environment_gets_local_runtime_sessions(
+async def test_a_plugins_stdio_server_is_discovered_with_the_client_environment(
     backend_contract_mistral_api: respx.Route,
-    backend_contract_mistral_response: Callable[..., httpx.Response],
-    backend_contract_persistent_config: None,
+    config_dir: Path,
     tmp_path: Path,
     process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """*Prepare*: A client that turns the target runtime on in the environment
-      it sends; the target runtime would start its processes from the
-      server's own environment.
-    *Do*: Start a session and run a turn.
-    *Assert*: The session runs on the local runtime.
+    """*Prepare*: A plugin's stdio MCP server that notes the variables it
+      starts with; this process has its own ``HOME`` and a variable only it
+      has; a client with its own ``HOME`` and ``PATH``.
+    *Do*: The client opens a session, which discovers the plugin's tools.
+    *Assert*: Every start of the server, its discovery's included, had the
+      client's ``HOME`` and ``PATH`` and never the variable only this process
+      has.
     """
     # Prepare
-    backend_contract_mistral_api.mock(
-        side_effect=lambda _request: backend_contract_mistral_response("done")
-    )
-    folder = tmp_path / "project-a"
+    report = tmp_path / "plugin_starts.txt"
+    _install_reporting_plugin(config_dir / "plugins", report)
+    monkeypatch.setenv("HOME", str(tmp_path / "process-home"))
+    monkeypatch.setenv("QA_PROCESS_ONLY", "process")
+    folder = tmp_path / "project"
     folder.mkdir()
     sent = _client_environment("a", "key-a", folder)
+    client_home = str(tmp_path / "client-home")
+    client_path = f"/client-a/bin:{sent.vars['PATH']}"
     connection = await connect_backend_contract_host(
         session_options=SessionOptions(cwd=str(folder)),
         capabilities=ClientCapabilities(),
         process_services=process_services,
         environment=ConnectionEnvironment(
-            vars={**sent.vars, "VIBE_EXPERIMENTAL_TARGET_RUNTIME": "true"}, cwd=sent.cwd
+            vars={**sent.vars, "HOME": client_home, "PATH": client_path}, cwd=sent.cwd
         ),
     )
     try:
         # Do
         session = await connection.host.open_session()
-        _ = [event async for event in session.act("hello")]
+        await session.resources.runtime.wait_until_ready()
+        await wait_for_background_integrations()
 
         # Assert
-        meta = tmp_path / "sessions" / "unified" / session.session_id / "meta.json"
-        assert json.loads(meta.read_text()).get("runtime") in {None, "local"}
+        starts = report.read_text(encoding="utf-8").splitlines()
+        assert starts
+        assert set(starts) == {f"{client_home}|{client_path}|unset"}
     finally:
         await connection.host.close()
 

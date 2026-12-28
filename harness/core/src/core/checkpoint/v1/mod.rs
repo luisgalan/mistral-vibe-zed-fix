@@ -204,7 +204,9 @@ fn recorded_waiting_context(state: &HarnessState) -> Option<usize> {
 /// A finished or committed-active Turn owns its latest group rather than leaving it waiting.
 fn legacy_waiting_context(state: &HarnessState) -> usize {
     match &state.turn {
-        TurnState::Idle | TurnState::Compacting { .. } => state.context.legacy_waiting_context(),
+        TurnState::Idle | TurnState::PostCompaction(_) | TurnState::Compacting { .. } => {
+            state.context.legacy_waiting_context()
+        }
         TurnState::Active(active) if active.is_awaiting_pre_agent_hook() => {
             state.context.legacy_waiting_context()
         }
@@ -221,6 +223,9 @@ fn is_no_estimate_correction(factor: &f64) -> bool {
 }
 
 fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
+    if let TurnState::PostCompaction(hook) = &state.turn {
+        validate_hook_binding_ids(&hook.bindings)?;
+    }
     if state
         .last_finished_turn_id
         .as_deref()
@@ -248,12 +253,8 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
             "active checkpoint after pre-agent hook cannot have waiting context".to_string(),
         );
     }
-    if state.pending_input.has_steering()
-        && state
-            .active()
-            .is_none_or(|active| active.require_steerable().is_err())
-    {
-        return Err("pending steering requires a steerable active turn".to_string());
+    if state.pending_input.has_steering() && state.active().is_none() {
+        return Err("pending steering requires an active turn".to_string());
     }
     if let TurnState::Terminal { turn_id, .. } = &state.turn
         && state.last_finished_turn_id.as_deref() != Some(turn_id)
@@ -265,6 +266,10 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
         match &active.phase {
             ActivePhase::AwaitingCompletion { action_id } => {
                 insert_pending_action_id(&mut pending_action_ids, action_id)?;
+            }
+            ActivePhase::PostCompaction(hook) => {
+                validate_hook_binding_ids(&hook.bindings)?;
+                insert_pending_action_id(&mut pending_action_ids, &hook.id())?
             }
             ActivePhase::AwaitingCompaction { pending } => {
                 let Some((turn_id, iterations)) = pending.in_turn_identity() else {

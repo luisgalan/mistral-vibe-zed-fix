@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::{mpsc, watch};
 
 use crate::app::App;
@@ -21,7 +21,7 @@ mod handoff;
 mod helpers;
 pub(crate) mod keys;
 #[doc(hidden)]
-pub use keys::route_key;
+pub use keys::{handle_resize, route_key};
 pub mod notifications;
 mod paste;
 #[doc(hidden)]
@@ -96,11 +96,15 @@ pub enum RunOutcome {
     },
 }
 
+/// Owned by the loop so exiting mid-connect also cancels election and fallback.
+pub type Connecting = futures::future::RemoteHandle<Result<crate::shared_server::Started>>;
+
 pub struct EventLoop {
     pub terminal: crate::terminal::Tui,
     pub terminal_guard: crate::terminal::TerminalGuard,
     pub app: App,
     pub client: Arc<Client>,
+    pub connecting: Option<Connecting>,
     /// The live app-server; the missing-key wizard replaces it with a fresh private child.
     pub server: Option<crate::server::ServerHandle>,
     /// The launch used for the first spawn; reused by that replacement.
@@ -108,7 +112,7 @@ pub struct EventLoop {
     pub config_tx: mpsc::Sender<config::Loaded>,
     pub sources: EventSources,
     pub input: mpsc::Receiver<crossterm::event::Event>,
-    /// Input the terminal sent before the loop existed, handled first, oldest first.
+    /// Pending input carried across the onboarding round.
     pub held_input: Vec<crossterm::event::Event>,
     /// Pauses `input` while the external editor owns the terminal.
     pub input_reader: crate::terminal_events::Reader,
@@ -162,16 +166,14 @@ impl EventLoop {
             if let StartupEvent::MissingApiKey { provider, env_key } = event {
                 return Ok(Some(LoopExit::NeedsOnboarding { provider, env_key }));
             }
-            if crate::event_handler::apply_startup_event(
+            crate::event_handler::apply_startup_event(
                 &mut self.app,
                 &self.client,
                 &self.config_tx,
                 event,
-            ) {
-                return Ok(Some(LoopExit::Quit(QuitReason::User)));
-            }
+            );
         }
-        crate::terminal::draw(&mut self.terminal, &mut self.app)?;
+        crate::terminal::draw(&mut self.terminal, &mut self.app).context("draw the first frame")?;
         crate::program_resume::flush(&mut self.app);
         crate::terminal_cwd::flush(&mut self.app);
         timings.record("first_draw");
@@ -189,9 +191,9 @@ impl EventLoop {
 
     /// Run to an exit; the summary is read only on a clean exit, the only case
     /// that prints the resume block.
-    pub async fn run(mut self) -> RunOutcome {
+    pub async fn run(mut self, timings: &mut crate::startup::StartupRecorder) -> RunOutcome {
         self.follow_width();
-        let (result, quit_reason) = match self.steady().await {
+        let (result, quit_reason) = match self.steady(timings).await {
             Ok(LoopExit::Quit(reason)) => (Ok(()), Some(reason)),
             Ok(LoopExit::NeedsOnboarding { provider, env_key }) => {
                 return RunOutcome::NeedsOnboarding {
@@ -202,9 +204,8 @@ impl EventLoop {
             }
             Err(error) => (Err(error), None),
         };
-        // Stop narration so the clip ends with the TUI and `read_aloud.ended` is
-        // queued before the session/stop telemetry flush.
         crate::turn_summary::cancel(&mut self.app);
+        crate::oidc_migration::cancel_for_exit(&mut self.app, &self.client);
         let _paused = release_terminal(
             &mut self.app,
             &mut self.input,
@@ -214,6 +215,7 @@ impl EventLoop {
             quit_reason,
         )
         .await;
+        crate::oidc_migration::await_exit(&mut self.app, &self.client, &mut self.shutdown).await;
         // Read the exit summary while the server is still alive, before the
         // session/stop drain; only a clean exit prints the resume block.
         let summary = match &result {

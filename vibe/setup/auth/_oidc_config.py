@@ -7,21 +7,35 @@ import sys
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
-_OIDC_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
+from vibe.utils.session_environment import session_variables
+
+_SSH_SESSION_ENV_VARS = ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT")
 
 
-def oidc_enabled() -> bool:
-    raw = os.environ.get("VIBE_CLI_OIDC_ENABLED", "").strip().lower()
-    # Off by default on Windows until the encrypted Windows token store is
-    # verified on Windows (INC-2058 / mistral-vibe#1838): unset or blank means
-    # off on Windows only.
-    if not raw and sys.platform == "win32":
-        return False
-    return raw not in _OIDC_DISABLED_VALUES
+def oidc_enabled(*, environ: Mapping[str, str] | None = None) -> bool:
+    """Whether CLI OIDC has a client registration for the configured issuer.
+
+    Built-in SaaS issuers (``https://auth.mistral.ai`` and
+    ``https://auth.globalaegis.net``) carry dedicated CLI registrations so
+    OIDC is unconditionally enabled for them. A custom
+    ``VIBE_CLI_OIDC_ISSUER`` requires an explicit ``VIBE_CLI_OIDC_CLIENT_ID``.
+    """
+    env = os.environ if environ is None else environ
+    issuer = env.get("VIBE_CLI_OIDC_ISSUER", _DEFAULT_ISSUER)
+    registration = _CLI_REGISTRATIONS.get(issuer)
+    client_id = env.get(
+        "VIBE_CLI_OIDC_CLIENT_ID",
+        registration.client_id if registration is not None else "",
+    )
+    return bool(issuer and client_id)
 
 
 type OidcFlow = Literal["browser", "device"]
 type OidcFlowPreference = Literal["auto", "browser", "device"]
+type OidcFlowFallback = Literal[
+    "browser_to_device", "device_to_browser", "skipped_unsupported"
+]
+type OidcFlowFallbackReason = Literal["callback_bind_error"]
 _ASCII_PRINTABLE_MIN = 0x20
 _ASCII_DEL = 0x7F
 
@@ -192,14 +206,7 @@ class OidcError(Exception):
         self.reason: OidcErrorReason | None = reason
 
 
-def require_oidc_enabled() -> None:
-    if not oidc_enabled():
-        raise OidcError("CLI OIDC authentication is disabled")
-
-
-def _oidc_config_from_env(*, require_flag: bool) -> OidcConfig:
-    if require_flag:
-        require_oidc_enabled()
+def _oidc_config_from_env() -> OidcConfig:
     issuer = os.environ.get("VIBE_CLI_OIDC_ISSUER", _DEFAULT_ISSUER)
     registration = _CLI_REGISTRATIONS.get(issuer)
     client_id = os.environ.get(
@@ -265,6 +272,20 @@ def validate_oidc_url(
     return value
 
 
+def is_ssh_session(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether ``environ`` (default: active session variables) indicates an SSH session."""
+    env = session_variables() if environ is None else environ
+    return any(bool(env.get(var, "").strip()) for var in _SSH_SESSION_ENV_VARS)
+
+
+def has_graphical_display(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether ``environ`` (default: active session variables) exposes an X11 or Wayland display."""
+    env = session_variables() if environ is None else environ
+    return bool(
+        env.get("DISPLAY", "").strip() or env.get("WAYLAND_DISPLAY", "").strip()
+    )
+
+
 def is_explicit_oidc_flow(
     requested: OidcFlowPreference | None = None,
     *,
@@ -273,7 +294,7 @@ def is_explicit_oidc_flow(
     """Whether ``requested`` or ``VIBE_CLI_OIDC_FLOW`` explicitly pinned a concrete flow."""
     if requested in {"browser", "device"}:
         return True
-    env = os.environ if environ is None else environ
+    env = session_variables() if environ is None else environ
     return env.get("VIBE_CLI_OIDC_FLOW", "").strip().lower() in {"browser", "device"}
 
 
@@ -300,17 +321,15 @@ def resolve_oidc_flow(
     """
     if requested in {"browser", "device"}:
         return cast(OidcFlow, requested)
-    env = os.environ if environ is None else environ
+    env = session_variables() if environ is None else environ
     configured = env.get("VIBE_CLI_OIDC_FLOW", "").strip().lower()
     if configured in {"browser", "device"}:
         return cast(OidcFlow, configured)
     if configured not in {"", "auto"}:
         raise OidcError("VIBE_CLI_OIDC_FLOW must be 'auto', 'browser', or 'device'")
     plat = sys.platform if platform is None else platform
-    has_display = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
-    over_ssh = bool(
-        env.get("SSH_CONNECTION") or env.get("SSH_TTY") or env.get("SSH_CLIENT")
-    )
+    has_display = has_graphical_display(env)
+    over_ssh = is_ssh_session(env)
     if delegated:
         remote_container = any(
             env.get(var, "").strip().lower() not in {"", "0", "false"}
@@ -355,5 +374,5 @@ class OidcConfig:
         return registration.regional_api_origins if registration is not None else ()
 
     @classmethod
-    def from_env(cls, *, require_flag: bool = True) -> OidcConfig:
-        return _oidc_config_from_env(require_flag=require_flag)
+    def from_env(cls) -> OidcConfig:
+        return _oidc_config_from_env()

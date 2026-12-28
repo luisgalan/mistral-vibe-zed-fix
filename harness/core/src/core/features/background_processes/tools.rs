@@ -28,6 +28,9 @@ struct ProcessStartInput {
 struct ProcessStartOutput {
     process_id: String,
     status: ProcessStatus,
+    /// OS process ID when the runtime supports handing this process to the caller.
+    #[schemars(range(min = 1))]
+    pid: Option<i64>,
 }
 
 pub(super) const MAX_OUTPUT_WAIT_MS: i64 = 30_000;
@@ -313,10 +316,8 @@ pub(crate) fn explain_write_schema_error(
         .map(|rejection| rejection.detail(alternative))
 }
 
-pub(crate) fn is_sandbox_name(name: &str) -> bool {
-    ToolName::ALL
-        .into_iter()
-        .any(|tool_name| tool_name.sandbox_name() == name)
+pub(crate) fn sandbox_names() -> impl Iterator<Item = &'static str> {
+    ToolName::ALL.into_iter().map(ToolName::sandbox_name)
 }
 
 #[cfg(test)]

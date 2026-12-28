@@ -92,7 +92,8 @@ from mistralai_vibe_local_harness.vibe._connector_actions import (
 )
 from mistralai_vibe_local_harness.vibe._connector_models import (
     ConnectorAuthorizationRequiredSignal,
-    ConnectorGateway,
+    ConnectorGatewayFactory,
+    ConnectorMetadataSource,
     ConnectorRouteSnapshot,
     ConnectorRuntimeEventSink,
     ResolvedConnectorCatalog,
@@ -134,6 +135,7 @@ from mistralai_vibe_local_harness.vibe._file_images import (
 from mistralai_vibe_local_harness.vibe._file_tools import FILE_SYSTEM
 from mistralai_vibe_local_harness.vibe._fork import (
     SessionForkSnapshot,
+    discarded_user_anchor,
     history_for_fork,
     history_user_anchor,
     holds_user_entry,
@@ -143,7 +145,6 @@ from mistralai_vibe_local_harness.vibe._fork import (
     injected_turn_start,
     processes_started_before,
     public_fork_cut,
-    skipped_user_anchor,
     turn_public_start,
 )
 from mistralai_vibe_local_harness.vibe._history import (
@@ -161,6 +162,7 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     has_hook_handlers,
     merge_hook_handlers,
     streams_provisional_content,
+    streams_tool_output,
 )
 from mistralai_vibe_local_harness.vibe._mcp_actions import McpToolExecutor
 from mistralai_vibe_local_harness.vibe._mcp_models import (
@@ -245,6 +247,7 @@ from mistralai_vibe_local_harness.vibe._session_id import (
     generate_session_id,
     is_canonical_uuid,
 )
+from mistralai_vibe_local_harness.vibe._session_metadata import connector_metadata
 from mistralai_vibe_local_harness.vibe._session_owner import read_owner, write_owner
 from mistralai_vibe_local_harness.vibe._shell_tools import BASH_TIMEOUT
 from mistralai_vibe_local_harness.vibe._storage import (
@@ -1001,7 +1004,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self._mcp_stdio_pool_lock = threading.Lock()
         self._connector_catalog: ResolvedConnectorCatalog | None = None
         self._connector_selection: ResolvedConnectorSelection | None = None
-        self._connector_gateway_factory: Callable[[], ConnectorGateway] | None = None
+        self._connector_gateway_factory: ConnectorGatewayFactory | None = None
         self._connector_gateway_authority_digest: str | None = None
         self._connector_policy_digest: str | None = None
         self._subagent_configuration_value: ResolvedSubagentConfiguration | None = None
@@ -1236,7 +1239,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         self,
         catalog: ResolvedConnectorCatalog,
         selection: ResolvedConnectorSelection,
-        gateway_factory: Callable[[], ConnectorGateway],
+        gateway_factory: ConnectorGatewayFactory,
         *,
         gateway_authority_digest: str | None = None,
     ) -> None:
@@ -2362,14 +2365,15 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         except ValueError:
             if injected:
                 raise
-            # A message a pre_agent hook blocked is only in the public history,
-            # which this reads whole only then.
-            skipped = skipped_user_anchor(
+            # A message no model call read (a pre_agent hook skipped its Turn, or
+            # the Turn ended before the hook passed it on) is only in the public
+            # history, which this reads whole only then.
+            discarded = discarded_user_anchor(
                 history, entry_id, materialized_history(public.history.entries)
             )
-            if skipped is None:
+            if discarded is None:
                 raise
-            return skipped
+            return discarded
 
     async def _cut_at_user_entry(  # noqa: PLR0914 - one cohesive cut path
         self,
@@ -3428,7 +3432,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
 
     def open_callbacks(self, root_session_id: str) -> tuple[JsonObject, ...]:
         callbacks: list[JsonObject] = []
-        for entry in self._sessions.values():
+        for entry in self._open_entries():
             session = entry.session
             if session.session_id == root_session_id:
                 callbacks.extend(session.open_callbacks())
@@ -4423,7 +4427,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             event_sink=publish_mcp_event, session_id=session_id
         )
         connector_runtime = self._new_connector_runtime(
-            event_sink=publish_connector_event, session_id=session_id
+            event_sink=publish_connector_event,
+            session_id=session_id,
+            metadata=lambda: connector_metadata(
+                None if session is None else session.adapter_config
+            ),
         )
         mcp_executor = McpToolExecutor(mcp_runtime) if mcp_runtime is not None else None
         connector_executor = (
@@ -4680,6 +4688,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 action_adapter.bind_notice_sink(runtime.append_public_history_entries)
                 action_adapter.bind_classification_sink(publish_event)
                 action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
+                if streams_tool_output(metadata.hook_bindings, foreign_ids):
+                    action_adapter.bind_tool_output_sink(
+                        runtime.append_provisional_tool_output
+                    )
                 if streams_provisional_content(handlers, metadata.hook_bindings):
                     action_adapter.bind_completion_delta_sink(
                         runtime.append_provisional_completion_content
@@ -4965,6 +4977,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             self._new_connector_runtime(
                 event_sink=publish_connector_event,
                 session_id=stored.manifest.session_id,
+                metadata=lambda: connector_metadata(
+                    None if session is None else session.adapter_config
+                ),
             )
             if integrations_enabled
             else None
@@ -5224,6 +5239,12 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             action_adapter.bind_notice_sink(runtime.append_public_history_entries)
             action_adapter.bind_classification_sink(publish_event)
             action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
+            if streams_tool_output(
+                stored.runtime_state.session_metadata.hook_bindings, foreign_ids
+            ):
+                action_adapter.bind_tool_output_sink(
+                    runtime.append_provisional_tool_output
+                )
             if streams_provisional_content(
                 handlers, stored.runtime_state.session_metadata.hook_bindings
             ):
@@ -5483,7 +5504,11 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         *,
         event_sink: ConnectorRuntimeEventSink | None = None,
         session_id: str | None = None,
+        metadata: ConnectorMetadataSource,
     ) -> ConnectorRuntime | None:
+        """``metadata`` reads the Session's configuration at each call: the
+        Session is built after its connector runtime, and can be reconfigured.
+        """
         gateway_factory = self._connector_gateway_factory
         if gateway_factory is None:
             return None
@@ -5497,7 +5522,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             for group in capability_set.tool_groups
         )
         return ConnectorRuntime(
-            gateway_factory(),
+            gateway_factory(metadata),
             event_sink=event_sink,
             claimed_groups=claimed_groups,
             session_id=session_id,
@@ -6383,7 +6408,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             self._connect_child_events(session)
             identity = session._runtime_for_host().identity
             if not isinstance(identity, SubagentSessionIdentity):
-                for entry in tuple(self._sessions.values()):
+                for entry in self._open_entries():
                     candidate = entry.session
                     if candidate.ephemeral:
                         continue
@@ -6487,6 +6512,12 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         entry = self._sessions.get(session_id)
         return entry.session if entry is not None and entry.state == "open" else None
 
+    def _open_entries(self) -> tuple[_LoadedSessionEntry, ...]:
+        # Skips closing and evicting entries: their Runtime may already be gone.
+        return tuple(
+            entry for entry in self._sessions.values() if entry.state == "open"
+        )
+
     def _require_live_child(
         self, child: ChildSessionHandle
     ) -> UnifiedHarnessSessionBackend:
@@ -6507,9 +6538,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
 
     def _live_listings(self) -> dict[str, _LiveListing]:
         listings: dict[str, _LiveListing] = {}
-        for session_id, entry in self._sessions.items():
-            if entry.state != "open":
-                continue
+        for entry in self._open_entries():
+            session_id = entry.session.session_id
             unsaved = entry.session._unsaved_listing_metadata()
             if entry.session.ephemeral and unsaved is None:
                 continue

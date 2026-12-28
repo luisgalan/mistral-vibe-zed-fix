@@ -53,6 +53,9 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "git",
     "git.exc",
     "git.refs.symbolic",
+    "google.auth",
+    "google.auth.exceptions",
+    "google.auth.transport.requests",
     "jsonschema",
     "jsonschema.exceptions",
     "keyring.errors",
@@ -62,10 +65,10 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "mcp.client.streamable_http",
     "mcp.shared.auth",
     "mcp.types",
+    "mcp.types.version",
     "mistralai.client",
     "mistralai.client.errors",
     "mistralai.client.models",
-    "mistralai.extra.observability",
     "mistralai.vibe.harness._project_instructions",
     "mistralai_vibe_local_harness",
     "mistralai_vibe_local_harness.protocol",
@@ -73,11 +76,10 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "mistralai_vibe_local_harness.session_api.app_server.session.models.callbacks",
     "mistralai_vibe_local_harness.session_api.app_server.session.procedures",
     "mistralai_vibe_local_harness.session_api.app_server.session.transport",
+    "mistralai_vibe_local_harness.session_api.session_values",
     "mistralai_vibe_local_harness.session_protocol",
     "mistralai_vibe_local_harness.vibe",
-    "mistralai_vibe_local_harness.vibe._foreign_hooks",
     "mistralai_vibe_local_harness.vibe._history",
-    "mistralai_vibe_local_harness.vibe._hook_matcher",
     "mistralai_vibe_local_harness.vibe._mcp_apps",
     "mistralai_vibe_local_harness.vibe._mcp_models",
     "mistralai_vibe_local_harness.vibe._mcp_naming",
@@ -89,7 +91,6 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "mistralai_vibe_local_harness.vibe._session_api_entries",
     "mistralai_vibe_local_harness.vibe._session_api_state",
     "mistralai_vibe_local_harness.vibe._session_api_transport",
-    "mistralai_vibe_local_harness.vibe._storage",
     "mistralai_vibe_local_harness.vibe._subagents._configuration",
     "mistralai_vibe_local_harness.vibe.adapters.generic._anthropic",
     "mistralai_vibe_local_harness.vibe.adapters.generic._bedrock",
@@ -97,19 +98,15 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "mistralai_vibe_local_harness.vibe.adapters.generic._vertex",
     "mistralai_vibe_local_harness.vibe.completion_profile",
     "mistralai_vibe_local_harness.vibe.plugins",
-    "opentelemetry",
-    "opentelemetry.exporter.otlp.proto.http.trace_exporter",
-    "opentelemetry.sdk.resources",
-    "opentelemetry.sdk.trace",
-    "opentelemetry.sdk.trace.export",
-    "opentelemetry.semconv._incubating.attributes",
-    "opentelemetry.trace",
     "pydantic",
     "referencing",
     "referencing.exceptions",
+    "requests",
     "sentry_sdk",
+    "sentry_sdk.envelope",
     "sentry_sdk.integrations.asyncio",
     "sentry_sdk.integrations.logging",
+    "sentry_sdk.transport",
     "setproctitle",
     "tomlkit",
     "tomlkit.items",
@@ -121,8 +118,10 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "vibe.app_server._cached_layers",
     "vibe.app_server._completion_attribution",
     "vibe.app_server._completion_facts",
+    "vibe.app_server._config_introspect",
     "vibe.app_server._context_breakdown",
     "vibe.app_server._credential_selection",
+    "vibe.app_server._cut_session_reader",
     "vibe.app_server._gc_tuning",
     "vibe.app_server._local_mcp_tools",
     "vibe.app_server._local_projects",
@@ -196,6 +195,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "vibe.core.config.harness_files._harness_manager",
     "vibe.core.config.layers.growthbook",
     "vibe.core.config.models",
+    "vibe.core.config.otel",
     "vibe.core.config.vibe_schema",
     "vibe.core.experiments.models",
     "vibe.core.git.errors",
@@ -236,7 +236,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "vibe.setup.auth._oidc_config",
     "vibe.setup.auth._oidc_credentials",
     "vibe.setup.auth._oidc_migration",
-    "vibe.setup.auth._oidc_otel",
+    "vibe.setup.auth._oidc_recovery",
     "vibe.setup.auth._oidc_runtime",
     "vibe.setup.auth._oidc_service",
     "vibe.setup.auth._oidc_tenant",
@@ -285,20 +285,33 @@ PLATFORM_EAGER_IMPORTS: Mapping[str, tuple[str, ...]] = {
 
 _TARGET_RUNTIME = (
     "Only target runtime Sessions import it (experimental_target_runtime, off"
-    " by default), and it loads that runtime's SDK: about 45 MB and 1 s more."
+    " by default), and it loads that runtime's SDK: about 75 MB and 0.45 s more"
+    " on harness 0.1.49 (HAR-1784)."
     " A process that expects target Sessions loads it before it serves"
     " (_target_preload)."
 )
+_OTEL_OBSERVABILITY = (
+    "Only target runtime Sessions and opt-in process OTel (enable_otel,"
+    " off by default) import it, keeping the OTel observability SDK off the"
+    " default startup path."
+)
 
 NOT_EAGER: Mapping[str, str] = {
-    "mistralai.observability.otel": _TARGET_RUNTIME,
-    "mistralai.vibe.harness.runtime.genai_telemetry_sink": _TARGET_RUNTIME,
-    "opentelemetry.sdk._logs.export": _TARGET_RUNTIME,
-    "opentelemetry.sdk.metrics.export": _TARGET_RUNTIME,
+    "mistralai.observability.otel": _OTEL_OBSERVABILITY,
+    "mistralai.vibe.harness.runtime.completion.credentials": _TARGET_RUNTIME,
+    "mistralai.vibe.harness.runtime.genai_telemetry_sink": _OTEL_OBSERVABILITY,
+    "opentelemetry.exporter.http.transport._base": _OTEL_OBSERVABILITY,
+    "opentelemetry.exporter.otlp.proto.http.trace_exporter": _OTEL_OBSERVABILITY,
+    "opentelemetry.sdk._logs.export": _OTEL_OBSERVABILITY,
+    "opentelemetry.sdk.metrics.export": _OTEL_OBSERVABILITY,
+    "vibe.app_server._local_genai_spans": _OTEL_OBSERVABILITY,
     "vibe.app_server._target_observations": _TARGET_RUNTIME,
+    "vibe.app_server._target_recovery": _TARGET_RUNTIME,
     "vibe.app_server._target_session_errors": _TARGET_RUNTIME,
     "vibe.app_server._target_session_store": _TARGET_RUNTIME,
     "vibe.app_server._target_summarize": _TARGET_RUNTIME,
+    "vibe.app_server._target_utility_completion": _TARGET_RUNTIME,
+    "vibe.setup.auth._oidc_otel": _OTEL_OBSERVABILITY,
 }
 
 

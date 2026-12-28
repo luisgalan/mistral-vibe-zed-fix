@@ -10,14 +10,18 @@ pin.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
+from functools import partial
 import os
 from pathlib import Path
+import stat
 from typing import TYPE_CHECKING, Any, Literal, Never, cast
 
 from mistralai_vibe_local_harness.session_protocol import (
+    BlockedSessionStatus,
     IdleSessionStatus,
+    JsonValue,
     PublicSession as HarnessPublicSession,
     RunningSessionStatus,
     SessionReadParams as HarnessSessionReadParams,
@@ -27,6 +31,10 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessSessionListItem,
     HarnessSessionReadResult,
     HarnessTurnConflictError,
+)
+from mistralai_vibe_local_harness.vibe._projection import (
+    preserve_resuming_projection,
+    settle_stalled_projection,
 )
 from mistralai_vibe_local_harness.vibe._session_id import generate_session_id
 from mistralai_vibe_local_harness.vibe._storage import SessionPin
@@ -44,16 +52,17 @@ from vibe.app_server._runtime_host_port import (
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_data_store import read_session_metadata
 from vibe.app_server._target_session_pins import read_target_pins
+from vibe.app_server._time import now_ms
 from vibe.app_server.protocol import ProtocolErrorCode
+from vibe.core.session.session_lease import held_session_ids
 from vibe.core.session.session_loader import METADATA_FILENAME
 from vibe.observability.logging import logger
 from vibe.utils.io import FileSignature, file_signature
 
 if TYPE_CHECKING:
-    from pydantic import JsonValue
-
     from mistralai_vibe_local_harness.session_protocol import SessionSnapshot
     from vibe.app_server._http_pool import SharedHttpTransportPool
+    from vibe.app_server._otel import ProcessOtel
     from vibe.app_server._runtime_host_port import ClosedContext
     from vibe.app_server._runtime_session_port import RuntimeSessionPort
     from vibe.app_server._session_api_commands import SessionApiCommands
@@ -68,10 +77,15 @@ class TargetRuntimeHost:
     """The target runtime's Sessions in one store."""
 
     def __init__(
-        self, storage_root: str, *, http_pool: SharedHttpTransportPool | None = None
+        self,
+        storage_root: str,
+        *,
+        http_pool: SharedHttpTransportPool | None = None,
+        otel: ProcessOtel | None = None,
     ) -> None:
         self._storage_root = storage_root
         self._http_pool = http_pool
+        self._otel = otel
         self._store: TargetSessionStore | None = None
         # Each Session's folders and starter, read again only once its ``meta.json``
         # changed.
@@ -144,6 +158,13 @@ class TargetRuntimeHost:
     async def write_title(self, session_id: str, title: str) -> None:
         await self._loaded().write_title(session_id, title)
 
+    async def stamp_owner(
+        self, session_id: str, owner: JsonValue, *, only_unstamped: bool = False
+    ) -> bool:
+        return await self._loaded().stamp_owner(
+            session_id, owner, only_unstamped=only_unstamped
+        )
+
     async def archive(
         self, session_id: str, archived: bool, *, closed_context: ClosedContext
     ) -> None:
@@ -162,7 +183,7 @@ class TargetRuntimeHost:
         self,
         params: HarnessSessionReadParams,
         *,
-        resuming_owner: object = None,
+        resuming_owner: JsonValue = None,
         resuming_session_ids: Collection[str] | None = None,
     ) -> HarnessSessionReadResult:
         """Read a closed Session through a short-lived runtime manager.
@@ -175,27 +196,97 @@ class TargetRuntimeHost:
         cwd = await self.session_cwd(session_id)
         if cwd is None:
             journal = sessions_dir(self._storage_root) / session_id / TARGET_JOURNAL
-            if await asyncio.to_thread(journal.is_file):
+            try:
+                has_journal = await asyncio.to_thread(_has_saved_journal, journal)
+            except OSError as exc:
+                raise SessionBackendError(
+                    ProtocolErrorCode.CONFLICT,
+                    f"Session '{session_id}' has an unreadable saved journal.",
+                ) from exc
+            if has_journal:
                 cwd = await self._loaded().saved_workdir(session_id)
         if cwd is None:
             raise _not_found(session_id)
         snapshot = await self._loaded().read_preview(
             session_id, cwd, params.history_limit
         )
+        state = snapshot.state
+        active = isinstance(
+            state.session.status, RunningSessionStatus | BlockedSessionStatus
+        )
+        if active or state.turn_queue.items:
+            root_id = state.session.root_session_id or session_id
+            storage_root = Path(self._storage_root)
+            live_ids = (session_id,) if root_id == session_id else (session_id, root_id)
+            if not await asyncio.to_thread(
+                held_session_ids, storage_root, only=live_ids
+            ):
+                latest = state.latest_turn
+                resuming = (
+                    active
+                    and latest is not None
+                    and latest.status == "in_progress"
+                    and await self._is_resuming_left_turn(
+                        session_id,
+                        root_id,
+                        latest.id,
+                        resuming_owner,
+                        resuming_session_ids,
+                    )
+                )
+                settled = (
+                    preserve_resuming_projection(state)
+                    if resuming
+                    else settle_stalled_projection(state, observed_at=now_ms())
+                )
+                snapshot = snapshot.model_copy(update={"state": settled})
         return HarnessSessionReadResult(
             snapshot=snapshot,
             cwd=cwd,
-            started_by_session_id=self.started_by(session_id),
+            started_by_session_id=self._started_by(session_id),
         )
 
-    def started_by(self, session_id: str) -> str | None:
+    async def _is_resuming_left_turn(
+        self,
+        session_id: str,
+        root_id: str,
+        turn_id: str,
+        resuming_owner: JsonValue,
+        resuming_session_ids: Collection[str] | None,
+    ) -> bool:
+        if resuming_session_ids is not None:
+            if (
+                session_id not in resuming_session_ids
+                and root_id not in resuming_session_ids
+            ):
+                return False
+        elif resuming_owner is None:
+            return False
+        from vibe.app_server._target_recovery import read_owner, recovery_exhausted
+
+        sessions = sessions_dir(self._storage_root)
+        if not await asyncio.to_thread(
+            lambda: (
+                (
+                    resuming_session_ids is not None
+                    or read_owner(sessions / root_id) == resuming_owner
+                )
+                and not recovery_exhausted(sessions / session_id / "target", turn_id)
+            )
+        ):
+            return False
+        store = self._loaded()
+        left = await store.saved_left_turns(root_id)
+        return not (left and await store.is_recovery_exhausted(left))
+
+    def _started_by(self, session_id: str) -> str | None:
         """The Session whose attached start started it, from its ``meta.json``."""
         return self._saved_record(
             sessions_dir(self._storage_root), session_id
         ).started_by
 
     async def started_by_session_id(self, session_id: str) -> str | None:
-        return await asyncio.to_thread(self.started_by, session_id)
+        return await asyncio.to_thread(self._started_by, session_id)
 
     async def delete(
         self, session_id: str, *, owner: object | None = None
@@ -215,28 +306,104 @@ class TargetRuntimeHost:
         )
 
     async def list_sessions(
-        self, *, interrupted: bool = False, owner: JsonValue = None
+        self,
+        *,
+        interrupted: bool = False,
+        unheld_owned: bool = False,
+        owner: JsonValue = None,
+        resuming_owner: JsonValue = None,
+        resuming_session_ids: Collection[str] | None = None,
+        session_ids: Collection[str] | None = None,
     ) -> list[HarnessSessionListItem]:
-        if interrupted and owner is None:
-            return []
         sessions = sessions_dir(self._storage_root)
-        if self._store is None and not await asyncio.to_thread(
-            self._folders.any_saved, sessions
-        ):
+        if (
+            loaded := await self._list_candidates(
+                sessions,
+                session_ids,
+                interrupted=interrupted,
+                unheld_owned=unheld_owned,
+                owner=owner,
+            )
+        ) is None:
             return []
-        store = self._loaded()
-        catalog = await store.catalog()
+        store, catalog, candidates = loaded
         if interrupted:
-            catalog = await store.interrupted_catalog(catalog, owner)
-        # The catalog has no Turn state: a Turn runs only in an open here.
-        turns = {session.id: store.active_turn_id(session.id) for session in catalog}
+            matched = await store.interrupted_catalog(candidates, owner)
+            visible = [session for session, _ in matched]
+            turns: dict[str, str | None] = {s.id: t for s, t in matched}
+        elif unheld_owned:
+            visible = await self._unheld_owned(store, sessions, candidates, owner)
+            turns = {}
+        else:
+            from vibe.app_server._target_recovery import read_owner
+
+            storage_root = Path(self._storage_root)
+            open_turns = store.open_turns_snapshot()
+            resuming_ids = (
+                None
+                if resuming_session_ids is None
+                else frozenset(resuming_session_ids)
+            )
+
+            def select_visible() -> tuple[list[Any], list[tuple[str, bool]]]:
+                selected: list[Any] = []
+                probes: list[tuple[str, bool]] = []
+                live_candidates: list[str] = []
+                for s in candidates:
+                    stamp = read_owner(sessions / s.id) if owner is not None else None
+                    if owner is not None and stamp is not None and stamp != owner:
+                        continue
+                    selected.append(s)
+                    if s.id in open_turns:
+                        continue
+                    if resuming_ids is not None and s.id in resuming_ids:
+                        probes.append((s.id, True))
+                    elif s.status == "running":
+                        resuming_match = (
+                            resuming_ids is None
+                            and resuming_owner is not None
+                            and (
+                                stamp
+                                if owner is not None
+                                else read_owner(sessions / s.id)
+                            )
+                            == resuming_owner
+                        )
+                        if resuming_match:
+                            probes.append((s.id, True))
+                        else:
+                            live_candidates.append(s.id)
+                if live_candidates:
+                    held = held_session_ids(storage_root, only=live_candidates)
+                    probes.extend(
+                        (sid, False) for sid in live_candidates if sid in held
+                    )
+                return selected, probes
+
+            visible, probes = await asyncio.to_thread(select_visible)
+            turns = dict(open_turns)
+            for sid, gate_exhausted in probes:
+                left = await store.saved_left_turns(sid)
+                if left and (
+                    not gate_exhausted
+                    or not await store.is_recovery_exhausted(left)
+                    or bool(
+                        await asyncio.to_thread(
+                            held_session_ids, storage_root, only=(sid,)
+                        )
+                    )
+                ):
+                    turns[sid] = left[0][1]
+
+        if not visible and (interrupted or unheld_owned or session_ids is not None):
+            return []
 
         def listed() -> list[HarnessSessionListItem]:
-            if not interrupted:
+            if not interrupted and not unheld_owned and session_ids is None:
                 paths = {sessions / s.id / "target" / "pins.json" for s in catalog}
                 self._pins = {p: v for p, v in self._pins.copy().items() if p in paths}
             items: list[HarnessSessionListItem] = []
-            for session in catalog:
+            for session in visible:
                 saved = self._saved_record(sessions, session.id)
                 # Pins have their own signature cache: a model pick can change
                 # them without changing meta.json. Never load a Session here.
@@ -249,7 +416,7 @@ class TargetRuntimeHost:
                             title=session.title,
                             preview=session.preview,
                             status=IdleSessionStatus()
-                            if (turn := turns[session.id]) is None
+                            if (turn := turns.get(session.id)) is None
                             else RunningSessionStatus(active_turn_id=turn),
                             created_at=session.created_at,
                             updated_at=session.updated_at,
@@ -266,6 +433,74 @@ class TargetRuntimeHost:
             return items
 
         return await asyncio.to_thread(listed)
+
+    async def _list_candidates(
+        self,
+        sessions: Path,
+        session_ids: Collection[str] | None,
+        *,
+        interrupted: bool,
+        unheld_owned: bool,
+        owner: JsonValue,
+    ) -> tuple[TargetSessionStore, list[Any], list[Any]] | None:
+        if (interrupted or unheld_owned) and owner is None:
+            return None
+        asked = None if session_ids is None else frozenset(session_ids)
+        if asked is not None:
+            if unheld_owned and self._store is not None:
+                asked -= self._store.local_live_session_ids()
+            if asked and not interrupted:
+                ids = asked
+                asked = await asyncio.to_thread(
+                    lambda: frozenset(
+                        sid
+                        for sid in ids
+                        if (sessions / sid / TARGET_JOURNAL).is_file()
+                    )
+                )
+            if not asked:
+                return None
+        if (
+            (asked is None or interrupted)
+            and self._store is None
+            and not await asyncio.to_thread(self._folders.any_saved, sessions)
+        ):
+            return None
+        store = self._loaded()
+        catalog = await store.catalog()
+        candidates = catalog if asked is None else [s for s in catalog if s.id in asked]
+        if asked is not None and not candidates:
+            return None
+        return store, catalog, candidates
+
+    async def _unheld_owned(
+        self,
+        store: TargetSessionStore,
+        sessions: Path,
+        candidates: list[Any],
+        owner: JsonValue,
+    ) -> list[Any]:
+        from vibe.app_server._target_recovery import read_owner
+
+        live = store.local_live_session_ids()
+        unopened = [s for s in candidates if s.id not in live]
+        if not unopened:
+            return []
+
+        def select() -> list[Any]:
+            owned = [s for s in unopened if read_owner(sessions / s.id) == owner]
+            if not owned:
+                return []
+            held = held_session_ids(
+                Path(self._storage_root), only=[s.id for s in owned]
+            )
+            return [s for s in owned if s.id not in held]
+
+        return [
+            s
+            for s in await asyncio.to_thread(select)
+            if s.id not in store.local_live_session_ids()
+        ]
 
     def _saved_cwd(self, sessions: Path, session_id: str) -> str | None:
         return self._saved_record(sessions, session_id).cwd
@@ -287,8 +522,17 @@ class TargetRuntimeHost:
         ``session_cwd``, when ``meta.json`` names no folder.
         """
         recorded = await self.session_cwd(session_id)
+        if recorded is None:
+            return None
         journal = sessions_dir(self._storage_root) / session_id / TARGET_JOURNAL
-        if recorded is None or not await asyncio.to_thread(journal.is_file):
+        try:
+            has_journal = await asyncio.to_thread(_has_saved_journal, journal)
+        except OSError as exc:
+            raise SessionBackendError(
+                ProtocolErrorCode.CONFLICT,
+                f"Session '{session_id}' has an unreadable saved journal.",
+            ) from exc
+        if not has_journal:
             return recorded
         return await self._loaded().saved_workdir(session_id) or recorded
 
@@ -381,12 +625,12 @@ class TargetRuntimeHost:
         scope: Any,
         running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> Any:
-        """The target stops no background process: running ones refuse it."""
-        del running_processes
         from vibe.app_server._target_summarize import check_summarizable
 
         async with self._loaded()._using_execution(session_id) as execution:
-            return await check_summarizable(execution, entry_id, scope=scope)
+            return await check_summarizable(
+                execution, entry_id, scope=scope, running_processes=running_processes
+            )
 
     async def summarize(
         self,
@@ -399,8 +643,6 @@ class TargetRuntimeHost:
         expected_last_entry_id: str | None,
         running_processes: Literal["refuse", "stop"] = "refuse",
     ) -> None:
-        """The target stops no background process: running ones refuse it."""
-        del running_processes
         from vibe.app_server._target_summarize import summarize
 
         async with self._loaded()._using_execution(session_id) as execution:
@@ -411,6 +653,7 @@ class TargetRuntimeHost:
                 summary=summary,
                 message=message,
                 expected_last_entry_id=expected_last_entry_id,
+                running_processes=running_processes,
             )
 
     def turn_limit(self, session_id: str) -> int | None:
@@ -422,6 +665,13 @@ class TargetRuntimeHost:
 
     async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any:
         return await self._loaded().rewrite_session_plugins(session_id, requested)
+
+    async def stop_background_processes(
+        self, session_id: str, *, before_entry_id: str
+    ) -> list[str]:
+        return await self._loaded().stop_background_processes(
+            session_id, before_entry_id=before_entry_id
+        )
 
     async def close(self) -> None:
         if self._store is not None:
@@ -437,8 +687,31 @@ class TargetRuntimeHost:
                 http_transport_pool=(
                     self._http_pool.target if self._http_pool is not None else None
                 ),
+                otel=self._otel,
             )
         return self._store
+
+
+def _has_saved_journal(journal: Path) -> bool:
+    """Return True when ``journal`` is a regular file, False when absent, and
+    propagate permission or I/O errors (Python 3.14 ``Path.is_file`` suppresses
+    them).
+    """
+    try:
+        return stat.S_ISREG(journal.stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+async def read_interrupted_target(
+    host: TargetRuntimeHost, session_id: str
+) -> HarnessSessionReadResult | None:
+    """Inspect the tree before read_closed settles a stranded projection."""
+    if not await host._loaded()._has_interrupted_turn(session_id):
+        return None
+    return await host.read_closed(
+        HarnessSessionReadParams(session_id=session_id, history_limit=0)
+    )
 
 
 def _not_found(session_id: str) -> SessionBackendError:
@@ -512,8 +785,14 @@ class _SessionFolders:
 
 
 class TargetRuntimeHosts:
-    def __init__(self, *, http_pool: SharedHttpTransportPool | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        http_pool: SharedHttpTransportPool | None = None,
+        otel: ProcessOtel | None = None,
+    ) -> None:
         self._http_pool = http_pool
+        self._otel = otel
         self._hosts: dict[Path, TargetRuntimeHost] = {}
 
     def for_storage_root(self, storage_root: str) -> TargetRuntimeHost:
@@ -521,9 +800,23 @@ class TargetRuntimeHosts:
         host = self._hosts.get(key)
         if host is None:
             host = self._hosts[key] = TargetRuntimeHost(
-                str(key), http_pool=self._http_pool
+                str(key), http_pool=self._http_pool, otel=self._otel
             )
         return host
+
+    async def borrow_lease(
+        self, storage_root: str, session_id: str
+    ) -> Callable[[], Awaitable[None]] | None:
+        """This process's lease of ``session_id``, a closed Session
+        ``storage_root``'s store keeps loaded until its deferred unload, lent
+        for a write to its files: the call that gives it back, or ``None`` when
+        none is kept.
+        """
+        host = self._hosts.get(Path(storage_root).expanduser().resolve())
+        store = None if host is None else host._store
+        if store is None or not await store.borrow_lease(session_id):
+            return None
+        return partial(store.return_lease, session_id)
 
     async def close(self) -> None:
         hosts, self._hosts = self._hosts, {}
@@ -540,4 +833,4 @@ class TargetRuntimeHosts:
             raise BaseExceptionGroup("Failed to close target runtime hosts", errors)
 
 
-__all__ = ["TargetRuntimeHost", "TargetRuntimeHosts"]
+__all__ = ["TargetRuntimeHost", "TargetRuntimeHosts", "read_interrupted_target"]

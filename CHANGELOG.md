@@ -5,6 +5,255 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.9] - 2026-12-23
+
+### Added
+
+- Sign in with a device code from its own option in `vibe --setup`, or press `d` on any browser sign-in waiting screen to switch to it in place
+
+### Changed
+
+- On Unix, services started through the local background process tool survive a successful headless CLI run. Set `headless_keep_processes = false` to stop them on exit.
+- Display math (`$$…$$`) written inside a sentence now renders as inline math instead of raw TeX
+
+### Fixed
+
+- Sessions on Mistral models that hold an animated GIF, such as one an MCP tool returned, no longer fail every later turn: the model sees a placeholder instead
+- A `/goal` keeps working through long tasks instead of stopping as blocked after a few automatic turns that only report progress.
+- Fall back to the private local token file when the Linux keyring is locked in headless or SSH sessions
+- Allowlisted `git log -L`, `git log --stdin` and `git diff` or `git log` with pathspec wildcards or `attr:` magic now ask before running, as they can read `.env` without naming it
+- `git diff`, `git log` and `git show` after value-less global options such as `--no-pager` now get the same sensitive-file checks
+- Allowlisted `git diff`, `git log` and `git show` now ask before reading a sensitive file such as `.env` or a file outside the working directory
+- `diff` and `git diff` comparing two directories now ask for approval of the exact command
+- Triple-clicking a wrapped paragraph selects and copies all of its rows, not only the clicked one
+- Esc from a shared skill's page in `/skills` goes back to the Shared tab after adding it, instead of jumping to My Skills
+- With the experimental target runtime and Smart Approve, a call held for a protected file, a write outside the writable roots or a secret print asks every time, as on the default runtime: "Allow for this session" no longer covers it later, and an allowlist or session grant no longer runs a shell write outside the writable roots unasked.
+- The bash tool asks before running a glob that expands to an option-like file name or to a path outside the working directory.
+
+## [3.2.8] - 2026-12-22
+
+### Added
+
+- Added `/login` slash command to sign in or re-authenticate with a Mistral account in-app (browser or device code) and automatically reload connectors into the live session.
+- Vim mode: `d`, `c` and `y` work with `j`, `k`, `G` and `gg` (`dj`, `yk`, `dG`, `cgg`), taking whole lines as in Vim
+- Drag across table cells to copy them as tab-separated values.
+- `vibe-acp` `/usage` shows the weekly limit of the Vibe plan, with its usage and reset time, when the platform reports it
+- `/usage` shows the weekly limit next to the month, with when it resets and when Vibe Code runs again
+- `vibe-acp` names the window that ran out, and when it resets, when the platform's out-of-allowance message says so
+- Export opt-in OpenTelemetry GenAI traces (agent, model, and tool spans) for sessions when `enable_telemetry` and `enable_otel` are enabled.
+
+### Changed
+
+- Vibe now selects summary instructions for the model that summarizes a long conversation, even when a different model handles the conversation.
+- If a conversation holds more images than the model takes in one request, Vibe now compacts it before the next request, unless the latest messages alone hold more images than the model takes.
+- Markdown replies highlight emphasis in theme colors, show task checkboxes, and respect table column alignment.
+- Markdown replies use distinct theme colors for H3 headings, bold/italic emphasis, inline code, and list markers.
+- Hovered links keep their color, turning bold and underlined over a faint tint instead of switching colors.
+- On exit, `vibe --continue` and `vibe --resume <id>` each print alone on their own line, so selecting the line copies only the command
+- A Vibe plan past its included usage reads "You've used your weekly included Vibe usage · resets Mon 09:00 UTC. Enable pay-as-you-go at admin.mistral.ai to keep going." instead of "Your account has no credit left. Add credit", which stays for API-key accounts
+- A goal billing stopped on a Vibe plan reads "Goal stopped: out of usage"; on an API-key account it still reads "Goal stopped: no credit left"
+- The ML4 system prompt asks the agent to look at its own screenshots with `read_file` when checking visual work, for models that can see images
+- OpenTelemetry tracing now configures its exporter once at process startup; changing `otel_endpoint` requires a restart.
+- A tool result above 8 MiB is now saved to a file and the model gets its path and an excerpt, instead of the turn failing or running out of memory
+- A model that reads images now sees the images tools return, such as `read_file` on a PNG, on any provider unless the provider sets `tool_result_images = false`, falling back to `[Image]` placeholders when the provider refuses them.
+
+### Fixed
+
+- On a self-hosted server, Vibe no longer reads the account and billing from Mistral's console, and shows no plan or usage there.
+- A `config.toml` whose `tools` or `tools.bash` is not a table no longer crashes at startup with `'list' object has no attribute 'get'`.
+- With the experimental target runtime, `--auto-approve` and a matching `read_file`, `write_file` or `edit` allowlist entry now skip the approval for files outside the working directory, as they do on the default runtime.
+- `vibe-acp` on the experimental target runtime can now allow a file read, write or edit outside the workspace once, instead of denying every answer.
+- `vibe-acp` no longer reports a turn whose model connection dropped, or whose model stream the provider aborted, as a crash
+- Under every approval policy, auto-approve included, Vibe now refuses a shell command that pipes a password to `sudo -S` or sets `SUDO_ASKPASS`, and starting a background process, or typing a command into one, that would wait at a sudo, doas, su, pkexec or run0 password prompt.
+- Opening a session no longer fails while another session is closing
+- Startup and sign-in no longer fail when the system keyring configuration is unreadable or malformed
+- You can type, edit and submit prompts while the shared app server starts, just as you can with a private server.
+- Closing a session while an MCP server is still starting no longer leaves that server starting in the background
+- Enter on the main conversation in the subagent list now closes the list instead of doing nothing
+- vibe-acp: a message sent while the conversation is being compacted now waits for the compaction to finish instead of failing with an internal error
+- ACP: when compaction fails, or a request is still too long after it, the editor now gets a "compaction failed" or context-too-long error that says what to do, instead of an internal error
+- On Linux 6.5 and later, the shared app server no longer refuses every terminal when Vibe runs on a Python build without `signal.pidfd_send_signal`
+- vibe-acp on Windows names the Vibe folder to repair when Windows denies access to a session's history, instead of an internal error
+- ACP: a config the user can fix no longer reaches crash reporting at startup, and other config load failures are reported with their layer and causes
+- vibe-acp: starting in a folder that was deleted now asks you to reopen the project instead of to reinstall Vibe
+- `/release-notes` lists every release: one without highlights shows "Bug fixes and improvements"
+- Reading or attaching an animated GIF now fails with a clear message instead of breaking every later turn of the session
+- When a Mistral sign-in expires, Vibe now offers in-app re-login on startup or resume, and warns instead of silently dropping connectors.
+- When the shared app server fails while checking a terminal, the terminal now says so and points to `vibe.log`, instead of claiming it was started by a session
+- Selecting text in a table cell now follows the pointer with wide characters, emoji and accents.
+- A table cell selection no longer drops when its table scrolls out of view during a drag.
+- Double-clicking a space in a table cell no longer selects the word before it.
+- With the experimental target runtime, accept-edits and edit grants no longer let `write_file` or `edit` change `.vibe/config.toml`, `.vibe/hooks.toml` or another file that decides what runs later without asking, as on the default runtime.
+- With the experimental target runtime and Smart Approve, Vibe's own tools (such as starting, archiving or moving sessions, and turning on auto-merge for someone else's pull request) now ask you when their permission rules ask, as they do on the default runtime, instead of letting Smart Approve run them.
+- `/clear` clears the screen again instead of keeping the previous conversation
+- Denied tool calls now show `Denied` in the transcript instead of past-tense verbs like `Created`, `Edited`, or `Ran`.
+- `/config` shows the hint to scroll a long setting description as soon as the page opens, and no longer shows it when the description is off screen
+- Smart approve works on models that refuse temperature or top_p, including Mistral 5 Flash and Nano
+- Mistral 5 Flash and Nano now use their known context window, image limits and reasoning efforts, fixing HTTP 400 errors during compaction.
+- Dragging the `/sessions` list's scrollbar scrolls the list, down to its last session
+- The `/hooks` details pane scrolls with the wheel and its scrollbar when a hook's details do not fit
+- A prompt typed after a message from another session is no longer read as part of that message
+- On macOS and Linux, stopping a CLI session no longer terminates other terminals connected to the shared app server
+
+### Removed
+
+- Temporary `VIBE_CLI_OIDC_ENABLED` rollback environment variable; default Mistral browser sign-in now always uses OIDC
+
+## [3.2.7] - 2026-12-18
+
+### Added
+
+- `s` in the subagents window or a subagent's view stops the highlighted subagent, and `a` stops all of them
+- The MCP and connector sign-in lists scroll with the mouse wheel and show a scrollbar
+- Vim `d`/`c`/`y` with `h`, `l` and Backspace (`dl`, `yl`, `cl`, `dh`, `d<BS>`...), with counts; Backspace reaches the line above, so `d<BS>` at a line start joins it to the previous one
+- Shell approvals show the agent’s short description above the command when available
+
+### Changed
+
+- On the experimental target runtime, a large tool result is saved to a file in the Session's folder and the model reads its start, its end and the file's path, as on the local runtime
+- In a subagent's view, `Ctrl+C` interrupts that subagent as it does the main turn
+- Typing `/` or `!` as the first character of a prompt opens command or shell mode and keeps the text, with the command popup filtered on it; typed anywhere else, they stay literal text
+- An error that ends the CLI now shows its underlying cause
+- Updating a uv install is faster: Vibe downloads a pending update in the background, so installing it takes about a second
+
+### Fixed
+
+- MCP servers now start in the right folder: `vibe-acp` runs stdio servers without a `cwd` in the session's folder, and a relative `cwd` resolves under the project that declares it
+- Two projects, or two folders of one project, whose MCP servers run the same command (`uv run server.py`) no longer share cached tools
+- A relative stdio MCP command that is not executable now reports that it cannot run, instead of a generic start error
+- Background cleanups and scans no longer fail when Vibe runs from a Nix-wrapped Python
+- vibe-acp: the first session on a fresh start now lists every model instead of only the default one
+- The MCP and connector sign-in box no longer crashes Vibe in a short terminal
+- Opening a subagent's conversation just after it finishes now shows its latest turn.
+
+## [3.2.6] - 2026-12-18
+
+### Added
+
+- `/scratchpad` opens a panel to browse and read the agent's scratchpad notes, or open one read-only in your editor, without a model call
+- Vim `f`/`F`/`t`/`T` to a character on the line, `;`/`,` to repeat that search, with counts, `d`/`c`/`y` and Visual mode
+- Vim text objects for brackets (`i(`, `a{`, `ib`, `iB`, `i[`, `i<`, ...), quoted strings (`i"`, `a'`, ...) and paragraphs (`ip`, `ap`), after `d`/`c`/`y` and in Visual mode
+
+### Changed
+
+- Prompts queued while the agent works are now sent one at a time, each as its own turn, instead of merged into a single turn
+- An empty Enter on a busy session steers only the oldest queued prompt into the running turn; the others stay queued
+- `/config` now describes `enable_notifications` when you open it.
+- Alias rows in the `/` command menu, such as `/new`, now say which command they alias
+
+### Fixed
+
+- Linux Secret Service keyring errors crashing credential storage, session startup, or server initialization when the keyring is unavailable or its config file is unreadable
+- Linux OIDC sign-in now falls back to a private 0600 token file in auto mode when Secret Service fails, while keeping locked keyrings and `VIBE_TOKEN_STORE=keyring` fail-closed
+- `/compact` no longer fails on very long sessions, and compacting a long reopened session no longer reads its whole saved history back into memory
+- Vim `Esc` after `r` in Visual mode now cancels it and keeps the selection
+- Vim `v`/`V` keep the column `j`/`k` aim at, and Visual-mode `j`/`k`/`Up`/`Down` no longer jump to the line start or end on the first or last line
+- Vim undo after `2cc` puts the caret where Vim does
+- Vim `r` followed by `Tab` now replaces with a Tab, in Normal and Visual mode
+- `/btw` no longer fails on models that refuse `top_p`
+
+## [3.2.5] - 2026-12-17
+
+### Added
+
+- Expand a running bash command (Ctrl+X, then Space) to watch its output as it prints, instead of waiting for it to end
+- Interactive Mistral account sign-in recovery prompt when a stored API key or sign-in fails with HTTP 401
+- A `/goal` shows its estimated cost next to its tokens when the models it used have prices in their config (`~` marks an estimate that leaves out cached input tokens or unpriced models), and can have a cost budget in US dollars: the goal stops at `budget_limited` once its estimated cost reaches it
+- Vim mode in the composer: Visual (`v`) and Visual Line (`V`) modes, the `y` operator (`yw`, `yiw`, `yy`, `Y`), `p`/`P` to put the last delete, change or yank, `iw`/`aw`/`iW`/`aW` word objects, counts (`3w`, `2dd`, `d3w`, `3p`, `3ia`), and `.` to repeat the last change
+- `/btw [question]` answers quick side questions about the conversation, with follow-ups, even while the agent works, without interrupting it or adding to its history
+- `/usage` opens a view with your Vibe plan usage, reset date and pay-as-you-go status, plus the session's agent statistics; click the footer's usage gauge or press `u` in navigation mode to open it too
+- An agent file can set `thinking`, the level its model runs at, next to `active_model`; a level that model does not offer is reported and ignored
+- A model in the configuration can set `max_images`, the most images one request may hold. It wins over the count that Vibe knows for the model.
+- An empty **Enter** on a `/compact` heading the queue interrupts the running turn and compacts right away
+- The app server tells each client what a session supports (a `capabilities` block on the session state)
+- `/org` (alias `/workspace`) switches the active Mistral organization and workspace mid-session from a searchable picker
+- Live progress and cancellation (`c`) during `/storage` leftover cleanup
+
+### Changed
+
+- Legacy Vibe API key holders can now be prompted with a mandatory Mistral account sign-in migration screen during rollout; setups where a corporate or custom Mistral proxy reuses MISTRAL_API_KEY fail closed for both soft and forced migration while equivalent public Mistral API base URLs remain eligible
+- A blank row separates the conversation from the status row above the prompt box again
+- The built-in Vibe guide explains how an MCP server's `prompt` helps the agent find its tools
+- The Generating line ends the conversation above the prompt box and stays visible while you scroll up
+- The pinned prompt shows only while you scroll up through the conversation
+- A brief notice like "Copied to clipboard" takes the blank row above the status row instead of adding a new row
+- Vibe no longer sends temperature or top_p to Mistral Large 4; the server picks them for each reasoning effort
+- With telemetry on, crash reports now also cover startup failures of interactive `vibe` (except when resuming a session with `--continue` or `--resume`) and of `vibe-acp`; they wait on disk until your settings are read, and are deleted unsent if telemetry is off
+- Smart approve now asks before running a command that names `authorized_keys`, `~/.ssh/rc`, `~/.ssh/environment`, `sshd_config` or `sudoers`, or runs `ssh-copy-id` or `visudo`, and before a file edit writes one of these files, since they grant lasting access to the machine. It asks every time, unless you approved that exact call earlier in the session.
+- File edits to config that a package manager or build tool runs code from, such as `.npmrc`, `.cargo/config.toml` or `.pre-commit-config.yaml`, now always ask first.
+- A session now keeps each request within the image limit of more models and providers. When a conversation holds more images than the model accepts, the oldest images are replaced by a short note, so the provider no longer refuses the request.
+- Routes outside the Mistral format had no image limit before. Now a model that Vibe does not know, on a llama.cpp, Ollama, gateway or other compatible server, takes 8 images per request unless its `max_images` is set.
+- The agent removing a pull request from the session no longer turns off its auto-merge on GitHub
+- `vibe -p` and vibe-acp no longer offer the agent the tools to add or remove the session's pull requests: they have no PR list
+- Prompts and slash commands submitted while a `!` command runs are queued behind it instead of being rejected, and the agent sees the command's output
+- `vibe-acp` starts faster by skipping unused field documentation in ACP protocol types
+- `/config` is a full-screen page that groups settings by theme in a sidebar, with readable names, On/Off values, where each value comes from, and a one-pane layout for narrow terminals
+- Editing a `/config` setting happens in the details pane instead of a popup, and warns when a higher layer, such as the project config, would keep the saved value from taking effect
+- Mistral sign-in on Windows now uses browser OIDC by default again (set `VIBE_CLI_OIDC_ENABLED=0` to use the legacy API-key flow)
+- On Windows, sign out before going back to Vibe 3.2.3 or older.
+- `/storage` cleanup no longer stops checking large leftover worktrees at a time or file-count limit
+- macOS Keychain OIDC credential errors now suggest unlocking the Keychain or switching token storage with `VIBE_TOKEN_STORE`
+
+### Fixed
+
+- On a self-hosted Mistral server without a model catalog, Vibe now lists the server's own models and defaults to one it serves, instead of a model the server refuses.
+- The model's `wait` now fails at once, telling the model to end its turn, when nothing can end it (no subagent, attached session owing a report or background process), instead of blocking the turn until its timeout; a second such wait in the same turn stops it. A message you send after such a wait starts the next turn instead of joining the waiting one
+- Model and thinking picks made in an ACP editor now apply to that session only, instead of changing your saved default model and other sessions
+- On Windows, a `bash.exe`, `pwsh.exe` or `git.exe` in the working folder is no longer used to find the shell; only absolute `PATH` entries and Git install folders are searched
+- Report expired or revoked Mistral account sign-ins as `sign_in_expired` instead of `invalid_api_key` on HTTP 401 turn failures
+- Worktrees Vibe made of the session's repository no longer count as outside the working directory, so editing them no longer prompts or, with `outside_workdir = "deny"`, gets refused
+- "Always allow" on an edit inside the workspace no longer auto-approves edits in every project: edits are allowed for the session only
+- The agent now tells you before adding an MCP server opens a browser sign-in, and passes on the sign-in URL right away
+- MCP OAuth login now offers protocol version 2025-11-25 in its initialize request, so servers that reject 2026-07-28 still start the login
+- Restoring a removed worktree now puts its saved work back as uncommitted changes on the branch's last commit, instead of leaving Vibe's unsigned snapshot commit as the branch tip, which repositories requiring signed commits refuse to push.
+- `/whoami` and account identity reads no longer fall back to a browser-session organization or workspace when using a non-Mistral model or when credential type cannot be verified
+- Vim `dw`, `de`, `db`, `cw` and `c^` now match Vim across line breaks and blank lines, and undo or redo puts the caret where Vim does
+- `vibe-acp` answers a prompt with too many file mentions, or a session load or resume without a session ID, as invalid params instead of an internal error
+- ACP `session/fork` now forks a saved session without resuming it first, and no longer answers "open in another window" for a session this process is still resuming
+- Messages sent right after `/cd` wait for the move to finish instead of failing and being lost
+- `vibe-acp` exits cleanly when the editor stops it again while it is shutting down
+- `vibe-acp` no longer fails a prompt with an internal error when another turn is still running in the session
+- `vibe-acp` no longer gets stuck with "A turn is already running" when the editor fails to receive an update or answer a permission request
+- Listing sessions no longer runs out of memory on very long sessions
+- Background jobs no longer report a crash after Vibe is updated under a running `vibe-acp`; they ask to restart it instead
+- Path allow and deny rules now match accented folder names whatever Unicode form macOS uses for them
+- Stopping a session no longer fails with "Timed out cancelling app-server background task(s)" once the session has closed
+- Older session history still loads when the latest window holds only hidden entries, and `/rewind` pages back through it instead of reporting no user message.
+- Redact `gen_ai.system_instructions` on exported OpenTelemetry spans when `otel_redaction` is set to `strict`.
+- `vibe-acp` release binaries for Intel Macs are published again
+- `/clear` and rewind no longer keep a question or approval from the session they leave
+- Resuming a session whose turn is still running no longer misses the messages, turn end or rename that arrive while Vibe starts
+- Slash commands typed while Vibe is busy or starting all wait and run in order, instead of the last one replacing the others
+- Tab no longer runs a waiting `/clear` that would drop the prompts queued behind the turn
+- `/compact`, `/clear` and `/retry` no longer leave Vibe stuck busy, or replace a session you switched to meanwhile, when their answer arrives late
+- Queued prompts the server removed, or that ran during a reconnect, no longer stay shown as queued or keep the loader spinning
+- The loader no longer flickers idle between a finished turn and the queued prompt that starts next
+- Escape before a prompt starts now interrupts its turn even when the turn starts more than 30 seconds later
+- Editing a queued prompt now holds it in the queue until you save or discard the edit, instead of asking to resend it as a new prompt
+- `vibe-acp` now starts stdio MCP servers from the editor in the session's working directory
+- `vibe-acp` no longer breaks session updates when a tool call has an invalid file path
+- Agents can start the built-in read-only `explore` subagent again: it can read files and load skills, but not write, edit or run commands.
+- GPT-6.3 Astra and GPT-6.2 Sol now get their 1,050,000-token context window, image input and thinking levels by default, and thinking `off` lowers their reasoning.
+- Automatically fall back to OIDC device-code sign-in when the local browser callback port cannot be bound
+- A session started in, or moved with `/cd` to, a linked git worktree no longer lists a merged or closed pull request of a reused branch name
+- A pull request a subagent opens right after it starts now shows in the session's PR list
+- The `vibe --resume` command printed on exit and after `/clear` now names the full session ID, so it no longer fails as ambiguous after a rewind or fork.
+- Reset stale organization attributes and re-evaluate experiments after switching authentication or tenant mid-session.
+- Incomplete Windows OIDC sign-out no longer resurrects or silently deletes unrevoked legacy Credential Manager sessions
+- Inline code, italics and links in table headers keep their own colors and styles
+- **Tab** running a slash command that waits behind a started turn no longer drops a queued `/compact`
+- A slash command waiting behind a queued `/compact` no longer shows a second `» Waiting` header
+- `vibe --worktree` no longer fails with "ambiguous object name" when the repository has a local branch or tag named like a remote branch, such as `origin/main`.
+- On macOS, Vibe no longer asks for Keychain access to an API key an older version saved just to check that the key exists. That check showed an unexplained dialog at startup, and again after you denied it.
+- On the experimental target runtime, `enter_worktree` now moves a session that was saved without its working folder
+- An MCP stdio server whose command is a relative path (such as `./mcp.sh`) now lists and runs the file in each project's folder instead of another project's cached tools, and reports a missing file as not found in its working folder.
+- Automatically fall back to a `0600` token file under `$VIBE_HOME` when macOS Keychain is unavailable over SSH during OIDC sign-in
+- A pull request a background command opens or checks out by URL (`gh pr create` or `gh pr checkout <url>` started in the background) now shows in the session's PR list
+- Allowlisting a command wrapper such as `env` or `timeout` no longer skips the option checks and denylist for the command it runs, such as `find -delete`
+- The install script works again with uv older than 0.9.8, using Python 3.13 there
+- Models on Vertex AI no longer fail with a missing `thought_signature` on the step after a tool call
+- A subagent's `start_session` call is refused instead of starting a session nested under it
+
 ## [3.2.4] - 2026-12-15
 
 ### Added

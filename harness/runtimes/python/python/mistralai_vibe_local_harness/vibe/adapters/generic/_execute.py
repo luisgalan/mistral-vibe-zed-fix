@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from html import escape
 import json
@@ -69,6 +69,7 @@ from mistralai_vibe_local_harness.vibe.adapters._provider_failure import (
     IncompleteProviderStream,
     ProviderRefusal,
     is_read_timeout,
+    read_provider_failure,
     until_connection_lost,
 )
 from mistralai_vibe_local_harness.vibe.adapters._reply_usage import (
@@ -88,6 +89,9 @@ from mistralai_vibe_local_harness.vibe.adapters._tool_call_finish import (
     CompletionSource,
     MalformedToolCalls,
     align_finish_reason,
+)
+from mistralai_vibe_local_harness.vibe.adapters._tool_message_images import (
+    refuses_tool_message_images,
 )
 from mistralai_vibe_local_harness.vibe.adapters.generic._base import (
     MODEL_HTTP_KEEPALIVE_EXPIRY_SECONDS,
@@ -112,6 +116,7 @@ from mistralai_vibe_local_harness.vibe.adapters.generic._openai_chat import (
 from mistralai_vibe_local_harness.vibe.adapters.generic._provider import ProviderView
 from mistralai_vibe_local_harness.vibe.adapters.generic._sse import iter_sse_lines
 from mistralai_vibe_local_harness.vibe.completion_profile import (
+    PROCESS_CATALOGUE_CACHE,
     StreamGuard,
     WireFormat,
     finish_reason as map_finish_reason,
@@ -123,6 +128,10 @@ logger = logging.getLogger(__name__)
 # signatures) are round-tripped through a RustReasoningPart's meta, so a resumed
 # assistant turn can send them back for KV-cache reuse.
 _REASONING_PAYLOADS_META_KEY = "vibe_reasoning_payloads"
+# A tool call's provider `extra_content` rides in its part's meta the same way,
+# with the provider that sent it: only that provider is sent it back, as others
+# may reject unknown message fields.
+_TOOL_CALL_EXTRA_CONTENT_META_KEY = "vibe_extra_content"
 
 # The finish reason OpenAI-compatible providers, Mistral among them, report when
 # they abort a generation part way.
@@ -131,6 +140,9 @@ _ABORTED_FINISH_REASON = "error"
 # The stop reason the Anthropic Messages API reports, with HTTP 200, when the
 # model declines a request.
 _REFUSAL_STOP_REASON = "refusal"
+
+# The statuses an endpoint refuses images in a tool message with.
+_TOOL_MESSAGE_IMAGES_REFUSED_STATUSES = frozenset({400, 422})
 
 # A completion is only interpretable next to the request knobs that decided it:
 # which model answered, what reasoning effort it was given, and how many tools it
@@ -217,6 +229,10 @@ async def execute_generic_completion(
     provider = _provider_view(config)
     adapter = _get_adapter(provider.api_style)
     wire = generic_wire(provider.api_style)
+    if PROCESS_CATALOGUE_CACHE.refuses_tool_message_images(
+        provider.api_base, route.model
+    ):
+        provider = replace(provider, tool_result_images=False)
     notices = RetryNotices(on_retry)
     current_attempt: ProviderAttempt | None = None
 
@@ -258,7 +274,9 @@ async def execute_generic_completion(
     def prepare() -> PreparedRequest:
         return adapter.prepare_request(
             model_name=route.model,
-            messages=[_to_llm_message(message) for message in sent_messages],
+            messages=[
+                _to_llm_message(message, provider.name) for message in sent_messages
+            ],
             temperature=route.temperature,
             top_p=route.top_p,
             tools=[_to_available_tool(tool) for tool in sent_tools],
@@ -279,11 +297,12 @@ async def execute_generic_completion(
             reasoning_support=route.reasoning,
         )
 
-    request = (
-        await asyncio.to_thread(prepare)
-        if costly_to_build(sent_messages, sent_tools)
-        else prepare()
-    )
+    async def build_request() -> PreparedRequest:
+        if costly_to_build(sent_messages, sent_tools):
+            return await asyncio.to_thread(prepare)
+        return prepare()
+
+    request = await build_request()
 
     headers = dict(request.headers)
     headers.update(config.request_headers())
@@ -313,19 +332,68 @@ async def execute_generic_completion(
     async with _generic_http_client(
         config, credential, response_hooks=(correlation_hook(config), observe_response)
     ) as client:
-        result = await call_with_retries(
-            complete_attempt,
-            max_elapsed_time_s=config.retry_max_elapsed_time_s,
-            max_time_with_sleep_s=config.retry_max_time_with_sleep_s,
-            notices=notices,
-            completion_budget=config.completion_budget,
-            pricing=route.pricing,
-        )
+
+        async def send() -> RustCompletionResult:
+            return await call_with_retries(
+                complete_attempt,
+                max_elapsed_time_s=config.retry_max_elapsed_time_s,
+                max_time_with_sleep_s=config.retry_max_time_with_sleep_s,
+                notices=notices,
+                completion_budget=config.completion_budget,
+                pricing=route.pricing,
+            )
+
+        try:
+            result = await send()
+        except Exception as error:
+            if not (
+                wire is WireFormat.OPENAI_CHAT
+                and provider.tool_result_images
+                and _has_tool_result_images(sent_messages)
+                and _refuses_tool_message_images(error)
+            ):
+                raise
+            logger.warning(
+                "%s (%s) takes no image in a tool message; sending [Image] in "
+                "its place from now on: %s",
+                provider.name,
+                route.model,
+                error,
+            )
+            PROCESS_CATALOGUE_CACHE.record_tool_message_images_refused(
+                provider.api_base, route.model
+            )
+            provider = replace(provider, tool_result_images=False)
+            request = await build_request()
+            result = await send()
 
     _warn_on_workless_completion(
         result, provider=provider, route=route, tools_offered=len(tools)
     )
     return result
+
+
+def _has_tool_result_images(messages: Sequence[RustMessage]) -> bool:
+    return any(
+        isinstance(message, RustToolMessage) and _blocks_images(message.content)
+        for message in messages
+    )
+
+
+def _refuses_tool_message_images(error: BaseException) -> bool:
+    """Whether the provider takes no image in a tool message, by its known texts.
+
+    A context overflow is never one, even when it names images: a request
+    without them could fit and hide the overflow.
+    """
+    failure = read_provider_failure(error)
+    if failure.response is None or failure.context_overflow:
+        return False
+    if failure.response.status not in _TOOL_MESSAGE_IMAGES_REFUSED_STATUSES:
+        return False
+    return failure.explanation is not None and refuses_tool_message_images(
+        failure.explanation
+    )
 
 
 class _StreamingHttpClient(Protocol):
@@ -656,7 +724,7 @@ def _to_available_tool(tool: RustToolDefinition) -> AvailableTool:
     )
 
 
-def _to_llm_message(message: RustMessage) -> LLMMessage:
+def _to_llm_message(message: RustMessage, provider_name: str) -> LLMMessage:
     if isinstance(message, RustSystemMessage):
         return LLMMessage(role=Role.system, content=_blocks_text(message.content))
     if isinstance(message, RustUserMessage):
@@ -666,7 +734,7 @@ def _to_llm_message(message: RustMessage) -> LLMMessage:
             images=_blocks_images(message.content) or None,
         )
     if isinstance(message, RustAssistantMessage):
-        return _assistant_to_llm_message(message)
+        return _assistant_to_llm_message(message, provider_name)
     if isinstance(message, RustToolMessage):
         return LLMMessage(
             role=Role.tool,
@@ -678,7 +746,9 @@ def _to_llm_message(message: RustMessage) -> LLMMessage:
     raise TypeError(f"Unsupported message type: {type(message).__name__}")
 
 
-def _assistant_to_llm_message(message: RustAssistantMessage) -> LLMMessage:
+def _assistant_to_llm_message(
+    message: RustAssistantMessage, provider_name: str
+) -> LLMMessage:
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     reasoning_payloads: list[dict[str, Any]] = []
@@ -698,6 +768,12 @@ def _assistant_to_llm_message(message: RustAssistantMessage) -> LLMMessage:
                 if isinstance(stored, list):
                     reasoning_payloads.extend(cast(list[dict[str, Any]], stored))
         elif isinstance(part, RustModelToolCallPart):
+            stored = (part.meta or {}).get(_TOOL_CALL_EXTRA_CONTENT_META_KEY)
+            extra_content = (
+                stored.get("content")
+                if isinstance(stored, dict) and stored.get("provider") == provider_name
+                else None
+            )
             tool_calls.append(
                 ToolCall(
                     id=part.id,
@@ -707,6 +783,9 @@ def _assistant_to_llm_message(message: RustAssistantMessage) -> LLMMessage:
                         name=part.name,
                         arguments=tool_call_wire_arguments(part.arguments),
                     ),
+                    extra_content=extra_content
+                    if isinstance(extra_content, dict)
+                    else None,
                 )
             )
         elif isinstance(part, RustResourceLinkContentBlock):
@@ -773,7 +852,7 @@ def _to_completion_result(
         parts.append(reasoning)
     if message.content:
         parts.append(RustTextContentBlock(text=message.content))
-    tool_call_parts = _tool_call_parts(message.tool_calls)
+    tool_call_parts = _tool_call_parts(message.tool_calls, source.provider)
     parts.extend(tool_call_parts)
 
     if not parts:
@@ -817,19 +896,25 @@ def _reasoning_part(message: LLMMessage) -> RustReasoningPart | None:
 
 
 def _tool_call_parts(
-    tool_calls: list[ToolCall] | None,
+    tool_calls: list[ToolCall] | None, provider_name: str
 ) -> list[RustCompletionResultToolCallPart]:
     parts: list[RustCompletionResultToolCallPart] = []
     for index, tc in enumerate(tool_calls or []):
         if not tc.function.name:
             continue
-        parts.append(
-            RustCompletionResultToolCallPart(
-                id=tc.id or f"tool_call_{tc.index if tc.index is not None else index}",
-                name=tc.function.name,
-                arguments_json=tc.function.arguments or "{}",
-            )
-        )
+        data: dict[str, Any] = {
+            "id": tc.id or f"tool_call_{tc.index if tc.index is not None else index}",
+            "name": tc.function.name,
+            "arguments_json": tc.function.arguments or "{}",
+        }
+        if tc.extra_content is not None:
+            data["_meta"] = {
+                _TOOL_CALL_EXTRA_CONTENT_META_KEY: {
+                    "provider": provider_name,
+                    "content": tc.extra_content,
+                }
+            }
+        parts.append(RustCompletionResultToolCallPart.model_validate(data))
     return parts
 
 

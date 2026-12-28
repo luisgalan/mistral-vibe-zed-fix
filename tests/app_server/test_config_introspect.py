@@ -16,6 +16,7 @@ from vibe.app_server._config_introspect import (
     effective_config_response,
     locking_layers,
     shadowed_writes,
+    shadowing_layer,
 )
 from vibe.app_server.protocol import (
     ConfigFieldKind,
@@ -28,7 +29,11 @@ from vibe.core.config.layers.growthbook import GrowthbookLayer
 from vibe.core.config.layers.overrides import OverridesLayer
 from vibe.core.config.layers.user import UserConfigLayer
 from vibe.core.config.models import ModelConfig, OtelRedactionMode
-from vibe.core.config.vibe_schema import VibeConfigSchema
+from vibe.core.config.vibe_schema import (
+    SANDBOX_KEYS,
+    VibeConfigSchema,
+    hidden_config_keys,
+)
 from vibe.core.experiments.active import ExperimentName
 
 
@@ -45,6 +50,7 @@ def test_popular_settings_are_valid_fields() -> None:
         "bypass_tool_permissions",
         "autocopy_to_clipboard",
         "ask_confirmation_on_exit",
+        "enable_notifications",
         "voice_mode_enabled",
         "enable_telemetry",
         "providers",
@@ -102,7 +108,10 @@ def test_build_field_wires_covers_schema_and_defaults(
     }
     assert {"include_model_info", "include_prompt_detail"} <= retired
     assert by_name.keys() == (
-        set(type(config).model_fields) - HIDDEN_SETTINGS - retired
+        set(type(config).model_fields)
+        - HIDDEN_SETTINGS
+        - hidden_config_keys(config)
+        - retired
         | {"max_context_length"}
     )
     assert not HIDDEN_SETTINGS & by_name.keys()
@@ -599,6 +608,27 @@ async def test_shadowed_writes_name_the_fields_a_locking_layer_keeps(
 
 
 @pytest.mark.asyncio
+async def test_shadowed_writes_name_a_project_value_over_a_user_write(
+    config_dir: Path, tmp_working_directory: Path
+) -> None:
+    from vibe.core.config import build_default_orchestrator
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    (config_dir / "config.toml").write_text('theme = "dark"\n')
+    project_config = tmp_working_directory / ".vibe" / "config.toml"
+    project_config.parent.mkdir(parents=True, exist_ok=True)
+    project_config.write_text('theme = "light"\n')
+    trusted_folders_manager.add_trusted(project_config.parent)
+    orchestrator = await build_default_orchestrator()
+
+    shadowed = shadowed_writes(
+        orchestrator, [("/theme", "user-toml"), ("/theme", "project-toml")]
+    )
+
+    assert shadowed == [ConfigShadowedWrite(path="/theme", origin="project-toml")]
+
+
+@pytest.mark.asyncio
 async def test_a_project_telemetry_opt_in_is_not_listed_as_a_source(
     config_dir: Path, tmp_working_directory: Path
 ) -> None:
@@ -628,6 +658,47 @@ async def test_a_project_telemetry_opt_in_is_not_listed_as_a_source(
     assert [entry.layer for entry in telemetry.layer_values] == ["user-toml", "default"]
 
 
+@pytest.mark.asyncio
+async def test_a_project_target_runtime_is_shadowed_and_omitted_from_sources(
+    config_dir: Path, tmp_working_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.core.config import build_default_orchestrator
+    from vibe.core.trusted_folders import trusted_folders_manager
+
+    monkeypatch.delenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", raising=False)
+    (config_dir / "config.toml").write_text("experimental_target_runtime = false\n")
+    project_config = tmp_working_directory / ".vibe" / "config.toml"
+    project_config.parent.mkdir(parents=True, exist_ok=True)
+    project_config.write_text("experimental_target_runtime = true\n")
+    trusted_folders_manager.add_trusted(project_config.parent)
+    orchestrator = await build_default_orchestrator()
+
+    shadowed = shadowed_writes(
+        orchestrator, [("/experimental_target_runtime", "project-toml")]
+    )
+    assert shadowed == [
+        ConfigShadowedWrite(path="/experimental_target_runtime", origin="user-toml")
+    ]
+    assert (
+        shadowing_layer(orchestrator, "experimental_target_runtime", "overrides")
+        is None
+    )
+
+    values = await collect_layer_values(orchestrator.layers, orchestrator.config)
+    target_runtime = {
+        wire.name: wire
+        for wire in build_field_wires(
+            orchestrator.config, values, locking_layers=locking_layers(orchestrator)
+        )
+    }["experimental_target_runtime"]
+
+    assert (target_runtime.value, target_runtime.origin) == (False, "user-toml")
+    assert [entry.layer for entry in target_runtime.layer_values] == [
+        "user-toml",
+        "default",
+    ]
+
+
 def test_the_settings_screen_never_shows_the_vibebot_ceiling() -> None:
     """Vibebot is behind the closed `vibe_bot` flag: its setting stays out of /config and Desktop's settings."""
     wires = build_field_wires(VibeConfigSchema(), {})
@@ -655,6 +726,48 @@ def test_the_config_schema_and_the_effective_config_leave_out_the_vibebot_ceilin
     ):
         assert key not in properties
         assert key not in effective.config
+
+
+def test_the_sandbox_settings_stay_hidden_while_the_flag_is_off() -> None:
+    from vibe.app_server._host import config_schema_response
+
+    config = VibeConfigSchema.model_validate({"sandbox": {"enabled": True}})
+
+    wires = {wire.name for wire in build_field_wires(config, {})}
+    effective = effective_config_response(config, bypass_tool_permissions=False)
+    properties = config_schema_response().config_schema["properties"]
+    assert isinstance(properties, dict)
+
+    assert SANDBOX_KEYS == {"sandbox", "experimental_enable_sandbox"}
+    assert SANDBOX_KEYS.isdisjoint(wires)
+    assert SANDBOX_KEYS.isdisjoint(effective.config)
+    assert SANDBOX_KEYS.isdisjoint(properties)
+
+
+def test_a_sessionless_read_hides_every_flag_gated_setting() -> None:
+    flag_on = VibeConfigSchema.model_validate({"experimental_enable_sandbox": True})
+
+    assert SANDBOX_KEYS <= hidden_config_keys(None)
+    assert SANDBOX_KEYS <= hidden_config_keys(VibeConfigSchema())
+    assert SANDBOX_KEYS.isdisjoint(hidden_config_keys(flag_on))
+    assert "vibe_bot_max_approval_policy" in hidden_config_keys(flag_on)
+
+
+def test_the_sandbox_settings_show_once_the_flag_is_on() -> None:
+    config = VibeConfigSchema.model_validate({
+        "experimental_enable_sandbox": True,
+        "sandbox": {"enabled": True},
+    })
+
+    wires = {wire.name: wire for wire in build_field_wires(config, {})}
+    effective = effective_config_response(config, bypass_tool_permissions=False)
+
+    sandbox = effective.config["sandbox"]
+    assert SANDBOX_KEYS <= wires.keys()
+    assert wires["sandbox"].description.startswith("Experimental:")
+    assert isinstance(sandbox, dict)
+    assert sandbox["enabled"] is True
+    assert effective.config["experimental_enable_sandbox"] is True
 
 
 def test_the_client_key_passphrase_is_redacted_and_hidden_from_settings() -> None:

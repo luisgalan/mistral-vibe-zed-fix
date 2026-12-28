@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field as dataclass_field
 from enum import Enum
 import math
 from types import NoneType, UnionType
@@ -17,10 +18,10 @@ from vibe.core.config._external_monitoring import is_external_monitoring_disable
 from vibe.core.config.admin_config import AdminConfigOutcome
 from vibe.core.platform_auth import (
     AuthTelemetry,
-    AuthTelemetryProvider,
     PlatformCredentialFactory,
     PlatformCredentialRequired,
     PlatformCredentialTarget,
+    auth_telemetry_for,
 )
 from vibe.core.platform_auth._mistral import (
     MistralCredentials,
@@ -36,6 +37,7 @@ from vibe.core.telemetry.types import (
     ExperimentAssignment,
     LaunchContext,
     TelemetryCallType,
+    TelemetryRuntime,
 )
 from vibe.core.utils.shell import ManualShellEnvironment
 from vibe.observability.logging import logger
@@ -102,6 +104,15 @@ class SkillCounts:
     loaded: int
     load_failures: int
     by_source: Mapping[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class ClientHookCounts:
+    """Per-type and failure-policy counts of client-callback hooks."""
+
+    by_type: Mapping[str, int] = dataclass_field(default_factory=dict)
+    strict: int = 0
+    fail_open: int = 0
 
 
 type ConfigValue = bool | int | float | str | None
@@ -348,6 +359,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
             Callable[[], ExperimentAttributes | None] | None
         ) = None,
         harness_backend: ExperimentSurface | None = None,
+        runtime: TelemetryRuntime | None = None,
         credentials: PlatformCredentialFactory | None = None,
     ) -> None:
         self._config_getter = config_getter
@@ -359,6 +371,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         self._user_plan_getter = user_plan_getter
         self._experiment_attributes_getter = experiment_attributes_getter
         self._harness_backend = harness_backend
+        self._runtime: TelemetryRuntime | None = runtime
         self._client: VibeAsyncHTTPClient | None = None
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self.last_correlation_id: str | None = None
@@ -398,10 +411,8 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
     def _resolve_auth_telemetry(
         self, mistral: MistralCredentials
     ) -> AuthTelemetry | None:
-        if not isinstance(mistral.credentials, AuthTelemetryProvider):
-            return None
         try:
-            return mistral.credentials.auth_telemetry()
+            return auth_telemetry_for(mistral.credentials, mistral.provider.api_base)
         except Exception:
             return None
 
@@ -459,6 +470,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
                 else None
             ),
             harness_backend=self._harness_backend,
+            runtime=self._runtime,
             auth_mechanism=(
                 auth_telemetry.auth_mechanism if auth_telemetry is not None else None
             ),
@@ -538,11 +550,23 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         task.add_done_callback(self._pending_tasks.discard)
 
     async def aclose(self) -> None:
-        if self._pending_tasks:
-            await asyncio.gather(*self._pending_tasks, return_exceptions=True)
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        try:
+            if self._pending_tasks:
+                await asyncio.gather(*self._pending_tasks, return_exceptions=True)
+        except BaseException:
+            pending = [t for t in list(self._pending_tasks) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                with suppress(BaseException):
+                    await asyncio.gather(*pending, return_exceptions=True)
+            raise
+        finally:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                with suppress(Exception):
+                    await client.aclose()
 
     def send_auto_compact_triggered(
         self,
@@ -576,7 +600,7 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
             payload["parent_session_id"] = parent_session_id
         self.send_telemetry_event("vibe.compaction_failed", payload)
 
-    def send_new_session(
+    def send_new_session(  # noqa: PLR0913 - one keyword per event property
         self,
         has_agents_md: bool,
         skills: SkillCounts,
@@ -587,10 +611,12 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         nb_post_agent_scoped_hooks: int,
         nb_post_agent_main_hooks: int,
         nb_hooks_by_type: Mapping[str, int] | None = None,
+        client_hooks: ClientHookCounts | None = None,
         started_by_session_id: str | None = None,
         start_link: Literal["attached", "detached"] | None = None,
     ) -> None:
         lc = self._launch_context
+        hooks_counts = client_hooks or ClientHookCounts()
         payload = {
             "has_agents_md": has_agents_md,
             "nb_skills": skills.loaded,
@@ -604,11 +630,18 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
             "has_outside_workdir_deny": has_outside_workdir_deny,
             "nb_post_agent_scoped_hooks": nb_post_agent_scoped_hooks,
             "nb_post_agent_main_hooks": nb_post_agent_main_hooks,
-            # One count per hook type (``nb_hooks_pre_tool``...), plugins included.
+            # One count per hook type (``nb_hooks_pre_tool``...), plugins and
+            # client hooks included.
             **{
                 f"nb_hooks_{hook_type}": count
                 for hook_type, count in (nb_hooks_by_type or {}).items()
             },
+            **{
+                f"nb_client_hooks_{hook_type}": count
+                for hook_type, count in hooks_counts.by_type.items()
+            },
+            "nb_client_hooks_strict": hooks_counts.strict,
+            "nb_client_hooks_fail_open": hooks_counts.fail_open,
             "entrypoint": lc.agent_entrypoint if lc else "unknown",
             "host_kind": "local",
             "version": __version__,
@@ -778,8 +811,23 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         }
         self.send_telemetry_event("vibe.remote_plugins.sync.done", payload)
 
-    def send_hook_triggered(self, *, hook_type: str, from_plugin: bool) -> None:
-        payload = {"hook_type": hook_type, "from_plugin": from_plugin}
+    def send_hook_triggered(
+        self,
+        *,
+        hook_type: str,
+        from_plugin: bool,
+        from_client: bool = False,
+        outcome: Literal["allow", "deny", "rewrite", "timeout", "malformed", "error"]
+        | None = None,
+        on_error: Literal["allow", "block"] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"hook_type": hook_type, "from_plugin": from_plugin}
+        if from_client:
+            payload["from_client"] = True
+        if outcome is not None:
+            payload["outcome"] = outcome
+        if on_error is not None:
+            payload["on_error"] = on_error
         self.send_telemetry_event("vibe.hook.triggered", payload)
 
     def send_admin_config_applied(
@@ -906,3 +954,46 @@ class TelemetryClient:  # noqa: PLR0904 - one typed send_* method per event
         if error_type is not None:
             payload["error_type"] = error_type
         self.send_telemetry_event("vibe.command.done", payload)
+
+    def send_oidc_token_store_fallback(
+        self,
+        *,
+        token_store: str,
+        fallback_reason: str | None = None,
+        trigger: Literal["refresh"] = "refresh",
+    ) -> None:
+        """Record an OIDC token refresh falling back to a non-keyring store.
+
+        Carries closed-vocabulary dimensions only: never tokens, file paths,
+        or raw backend error messages.
+        """
+        payload: dict[str, Any] = {
+            "token_store": token_store,
+            "trigger": trigger,
+            "metadata": {},
+        }
+        if fallback_reason is not None:
+            payload["fallback_reason"] = fallback_reason
+        self.send_telemetry_event("vibe.oidc_token_store.fallback", payload)
+
+    def send_oidc_refresh_rejected(
+        self,
+        *,
+        error_code: Literal["invalid_grant"] = "invalid_grant",
+        token_store: str,
+        hours_since_last_refresh: float | None = None,
+    ) -> None:
+        """Record an OIDC refresh token permanently rejected by the IdP.
+
+        Carries closed-vocabulary dimensions and rounded hours since the last
+        token refresh only: never tokens, file paths, user identifiers, or raw
+        IdP error strings.
+        """
+        payload: dict[str, Any] = {
+            "error_code": error_code,
+            "token_store": token_store,
+            "metadata": {},
+        }
+        if hours_since_last_refresh is not None:
+            payload["hours_since_last_refresh"] = hours_since_last_refresh
+        self.send_telemetry_event("vibe.oidc_refresh.rejected", payload)

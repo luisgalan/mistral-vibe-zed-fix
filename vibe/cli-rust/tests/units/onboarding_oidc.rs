@@ -62,7 +62,7 @@ fn non_browser_provider_auth_routing_respects_oidc_flag() {
         let mut state = OnboardingState::default();
         state.context.supports_browser_sign_in = false;
         state.context.oidc_enabled = enabled;
-        state.context.provider.name = "internal-ai-gateway".into();
+        state.context.provider.name = "example-gateway".into();
         state.context.provider.browser_auth_base_url = None;
         state.context.provider.browser_auth_api_base_url = None;
         state.config = state.context.clone();
@@ -388,12 +388,13 @@ fn oidc_completed_submits_choices_after_the_success_dwell() {
             cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            storage_notice: None,
         },
     );
     let (at, action) = state.finished.as_ref().expect("armed");
     assert!(matches!(
         action,
-        Action::CompleteOidc(Some(vibe_rs::server::CliAuthMechanism::Oidc))
+        Action::CompleteOidc(Some(vibe_rs::server::CliAuthMechanism::Oidc), None)
     ));
     assert!(*at >= before + SUCCESS_DWELL);
 }
@@ -512,6 +513,7 @@ fn oidc_device_flow_wire_and_state_folding() {
                 "https://auth.mistral.ai/device?user_code=WDJB-MJHT".into(),
             ),
             user_code: "WDJB-MJHT".into(),
+            fallback_reason: None,
         },
     );
     assert!(state.device_flow);
@@ -530,6 +532,7 @@ fn oidc_device_flow_wire_and_state_folding() {
             verification_uri: "https://auth.mistral.ai/device".into(),
             verification_uri_complete: None,
             user_code: "ABCD-1234".into(),
+            fallback_reason: None,
         },
     );
     assert_eq!(
@@ -688,6 +691,7 @@ fn esc_is_ignored_during_device_finishing_and_success_dwell() {
             verification_uri: "https://auth.mistral.ai/device".into(),
             verification_uri_complete: None,
             user_code: "WDJB-MJHT".into(),
+            fallback_reason: None,
         },
     );
     apply_sign_in_event(
@@ -715,6 +719,7 @@ fn esc_is_ignored_during_device_finishing_and_success_dwell() {
             cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            storage_notice: None,
         },
     );
     assert!(device.browser_sign_in.is_finishing());
@@ -761,6 +766,7 @@ fn late_oidc_completed_after_failure_transitions_to_success_and_locks_retry() {
             cli_auth_mechanism: Some(vibe_rs::server::CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            storage_notice: None,
         },
     );
     assert_eq!(state.browser_sign_in.variant, SignInVariant::Success);
@@ -824,4 +830,79 @@ fn shell_override_banner_clarifies_oidc_precedence_when_oidc_active() {
         api_key_frame.contains("overrides the key saved by setup"),
         "{api_key_frame}"
     );
+}
+
+#[test]
+fn custom_domain_mistral_default_routes_to_oidc_unless_split_horizon() {
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for domain in [
+        "https://console.mistral.ai",
+        "https://CONSOLE.MISTRAL.AI:443",
+        "CONSOLE.MISTRAL.AI",
+    ] {
+        let mut state = OnboardingState {
+            open: true,
+            screen: Screen::CustomDomain,
+            sign_in_target_selected: 1,
+            ..Default::default()
+        };
+        state.context.oidc_enabled = true;
+        state.custom_domain.value = domain.into();
+        assert!(matches!(
+            screens::handle_key(&mut state, enter),
+            Some(Action::StartBrowserSignIn)
+        ));
+        assert_eq!(state.sign_in_target_selected, 0, "domain={domain}");
+        assert!(
+            state.context.uses_oidc(state.sign_in_target_selected == 0),
+            "domain={domain}"
+        );
+        assert_eq!(
+            state.context.provider.browser_auth_base_url.as_deref(),
+            Some("https://console.mistral.ai"),
+            "domain={domain}"
+        );
+    }
+
+    let mut from_custom = OnboardingState {
+        open: true,
+        screen: Screen::CustomDomain,
+        sign_in_target_selected: 1,
+        ..Default::default()
+    };
+    from_custom.context.oidc_enabled = true;
+    from_custom.context.provider.api_base = "https://api.acme.internal/v1".into();
+    from_custom.context.provider.browser_auth_base_url =
+        Some("https://console.acme.internal".into());
+    from_custom.context.provider.browser_auth_api_base_url =
+        Some("https://console.acme.internal/api".into());
+    from_custom.context.vibe_base_url = "https://chat.acme.internal".into();
+    from_custom.config = from_custom.context.clone();
+    from_custom.custom_domain.value = "https://CONSOLE.MISTRAL.AI:443".into();
+    assert!(matches!(
+        screens::handle_key(&mut from_custom, enter),
+        Some(Action::StartBrowserSignIn)
+    ));
+    assert_eq!(from_custom.sign_in_target_selected, 0);
+    assert_eq!(
+        from_custom.context.provider.api_base,
+        "https://api.mistral.ai/v1"
+    );
+    assert_eq!(from_custom.context.vibe_base_url, "https://chat.mistral.ai");
+
+    let mut split = OnboardingState {
+        open: true,
+        screen: Screen::CustomDomain,
+        sign_in_target_selected: 1,
+        ..Default::default()
+    };
+    split.context.oidc_enabled = true;
+    split.custom_domain.value = "https://console.mistral.ai".into();
+    split.custom_domain_api.value = "https://connector.internal/api".into();
+    assert!(matches!(
+        screens::handle_key(&mut split, enter),
+        Some(Action::StartBrowserSignIn)
+    ));
+    assert_eq!(split.sign_in_target_selected, 1);
+    assert!(!split.context.uses_oidc(split.sign_in_target_selected == 0));
 }

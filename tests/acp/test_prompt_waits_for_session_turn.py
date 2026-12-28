@@ -586,3 +586,87 @@ async def test_a_prompt_waits_for_the_loop_turn_to_settle_before_it_starts(
     assert response["result"]["stopReason"] == "end_turn"
     assert response["result"]["usage"]["outputTokens"] == 50
     assert sentry_events == []
+
+
+def _end_event_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def no_events(_self: AppServerSession) -> AsyncGenerator[AppServerEvent]:
+        return
+        yield
+
+    monkeypatch.setattr(AppServerSession, "events", no_events)
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_waits_for_a_loop_turn_after_the_event_stream_ended(
+    peer: _Peer,
+    sessions: _Sessions,
+    model: _HeldModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    _end_event_stream(monkeypatch)
+    session_id = await _new_session(peer, tmp_path)
+    prepared = _signal_when_prompt_prepared(sessions, monkeypatch)
+    await _start_loop_turn(sessions, model)
+    prompt = await peer.prompt(session_id)
+    await asyncio.wait_for(prepared.wait(), timeout=10)
+
+    model.release.set()
+    response = await asyncio.wait_for(prompt, timeout=10)
+
+    assert response.get("error") is None
+    assert response["result"]["stopReason"] == "end_turn"
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+async def test_a_turn_still_running_after_the_event_stream_ended_refuses_the_prompt(
+    peer: _Peer,
+    sessions: _Sessions,
+    model: _HeldModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    _end_event_stream(monkeypatch)
+    monkeypatch.setattr("vibe.acp.session._ENDED_EVENTS_TURN_WAIT_SECONDS", 0.0)
+    session_id = await _new_session(peer, tmp_path)
+    await _start_loop_turn(sessions, model)
+
+    response = await asyncio.wait_for(await peer.prompt(session_id), timeout=10)
+
+    assert response["error"]["code"] == TURN_ALREADY_RUNNING
+    assert sessions.current.turn_active
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_sent_while_the_session_compacts_runs_once_compaction_ends(
+    peer: _Peer, model: _HeldModel, tmp_path: Path, sentry_events: list[dict[str, Any]]
+) -> None:
+    model.release.set()
+    session_id = await _new_session(peer, tmp_path)
+    assert (await asyncio.wait_for(await peer.prompt(session_id), timeout=10))[
+        "result"
+    ]["stopReason"] == "end_turn"
+    # Hold the compaction's model call.
+    model.called.clear()
+    model.release.clear()
+    compact = await peer.request(
+        "session/prompt",
+        {"sessionId": session_id, "prompt": [{"type": "text", "text": "/compact"}]},
+    )
+    await asyncio.wait_for(model.called.wait(), timeout=10)
+
+    prompt = await peer.prompt(session_id)
+    # Time for the prompt's turn/start to be refused by the compaction.
+    await asyncio.sleep(0.5)
+    model.release.set()
+    compacted = await asyncio.wait_for(compact, timeout=10)
+    response = await asyncio.wait_for(prompt, timeout=10)
+
+    assert compacted.get("error") is None
+    assert response.get("error") is None
+    assert response["result"]["stopReason"] == "end_turn"
+    assert sentry_events == []

@@ -1,4 +1,4 @@
-//! Test doubles for `Client`, with no app-server behind them.
+//! Clients without a transport: local input during startup and test doubles.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
@@ -9,32 +9,46 @@ use tokio::sync::mpsc;
 use super::{Client, Notification, Pending};
 
 impl Client {
-    /// A `Client` whose writer and reader channels are immediately closed, so
-    /// every `request` fails. Used only in tests that exercise pure reducer
-    /// logic without a running app-server.
+    /// Local input before connection: no RPC can be sent or left waiting for a reply.
+    pub fn disconnected() -> Self {
+        let (to_writer, _) = mpsc::unbounded_channel();
+        let pending = Pending::default();
+        pending.close();
+        Self::with_writer(to_writer, pending)
+    }
+
     #[doc(hidden)]
     pub fn stub() -> Self {
-        let (to_writer, writer_rx) = mpsc::unbounded_channel::<Option<String>>();
-        // Drop the writer receiver so `request` fails immediately.
-        drop(writer_rx);
-        Self::with_writer(to_writer, Pending::default())
+        Self::disconnected()
     }
 
     /// A `Client` that answers every request with `null` and hands each written
     /// frame to the returned receiver, so a test can assert what reached the wire.
     #[doc(hidden)]
     pub fn stub_answering() -> (Self, mpsc::UnboundedReceiver<Value>) {
-        Self::stub_recording(true)
+        Self::stub_recording(|_| true)
+    }
+
+    /// A `Client` that answers only `methods`, handing each written frame to the returned receiver.
+    #[doc(hidden)]
+    pub fn stub_answering_only(
+        methods: &'static [&'static str],
+    ) -> (Self, mpsc::UnboundedReceiver<Value>) {
+        Self::stub_recording(|method| methods.contains(&method))
     }
 
     /// A `Client` that never answers, handing each written frame to the returned receiver.
     #[doc(hidden)]
     pub fn stub_silent() -> (Self, mpsc::UnboundedReceiver<Value>) {
-        Self::stub_recording(false)
+        Self::stub_recording(|_| false)
     }
 
-    /// A `Client` handing each written frame to the returned receiver, and answering every request with `null` when `answering`.
-    fn stub_recording(answering: bool) -> (Self, mpsc::UnboundedReceiver<Value>) {
+    /// A `Client` that answers each request using `responder`, handing written frames to the returned receiver.
+    #[doc(hidden)]
+    pub fn stub_with_responder<F>(mut responder: F) -> (Self, mpsc::UnboundedReceiver<Value>)
+    where
+        F: FnMut(&Value) -> Option<Result<Value, super::RequestFailure>> + Send + 'static,
+    {
         let (to_writer, mut writer_rx) = mpsc::unbounded_channel::<Option<String>>();
         let (frames_tx, frames_rx) = mpsc::unbounded_channel();
         let pending = Pending::default();
@@ -44,14 +58,42 @@ impl Client {
                 let Ok(frame) = serde_json::from_str::<Value>(&frame) else {
                     continue;
                 };
-                let responder = frame
+                let id = frame.get("id").and_then(Value::as_u64);
+                let response = responder(&frame);
+                let _ = frames_tx.send(frame);
+                if let Some(id) = id {
+                    match response {
+                        Some(res) => answers.deliver(id, res),
+                        None => {
+                            answers.remove(id);
+                        }
+                    }
+                }
+            }
+        });
+        (Self::with_writer(to_writer, pending), frames_rx)
+    }
+
+    /// A `Client` handing each written frame to the returned receiver, and answering with `null` the requests `answering` accepts.
+    fn stub_recording(
+        answering: impl Fn(&str) -> bool + Send + 'static,
+    ) -> (Self, mpsc::UnboundedReceiver<Value>) {
+        let (to_writer, mut writer_rx) = mpsc::unbounded_channel::<Option<String>>();
+        let (frames_tx, frames_rx) = mpsc::unbounded_channel();
+        let pending = Pending::default();
+        let answers = pending.clone();
+        crate::work::spawn_daemon(async move {
+            while let Some(Some(frame)) = writer_rx.recv().await {
+                let Ok(frame) = serde_json::from_str::<Value>(&frame) else {
+                    continue;
+                };
+                let id = frame
                     .get("id")
                     .and_then(Value::as_u64)
-                    .filter(|_| answering)
-                    .and_then(|id| answers.take(id));
+                    .filter(|_| answering(frame["method"].as_str().unwrap_or_default()));
                 let _ = frames_tx.send(frame);
-                if let Some(responder) = responder {
-                    let _ = responder.send(Ok(Value::Null));
+                if let Some(id) = id {
+                    answers.deliver(id, Ok(Value::Null));
                 }
             }
         });

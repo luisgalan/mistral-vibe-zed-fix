@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 import errno
 import json
 import logging
 from pathlib import Path
 import socket
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 from acp import RequestError
@@ -24,8 +24,16 @@ from tests.acp.test_prompt_usage_limit import (
 from tests.acp.test_session import _make_session
 from tests.stubs.fake_client import FakeClient
 from vibe.acp.agent import VibeAcpAgent
-from vibe.acp.exceptions import InternalError, UsageLimitError
+from vibe.acp.exceptions import (
+    INVALID_PARAMS,
+    CompactionError,
+    InternalError,
+    InvalidRequestError,
+    UsageLimitError,
+    VibeHomeAccessDeniedError,
+)
 from vibe.app_server._background_worker import BackgroundWorkerDiedError
+from vibe.app_server.events import AppServerEvent
 from vibe.app_server.local import LocalHarnessOptions
 from vibe.app_server.models import (
     AccountStatus,
@@ -40,7 +48,9 @@ from vibe.app_server.protocol import (
 )
 from vibe.app_server.session import AppServerSession
 from vibe.core.utils.remote_cache import RemoteFetchFailedError
+from vibe.observability.sentry import capture_sentry_exception
 from vibe.setup.auth.onboarding_context import OnboardingContext
+from vibe.utils.vibe_home import get_vibe_home
 
 
 async def _onboarding_context() -> OnboardingContext:
@@ -242,6 +252,317 @@ async def test_a_mapped_turn_failure_is_not_reported(
     assert sentry_events == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", ["compaction_replacement_too_large", "compaction_request_too_large"]
+)
+async def test_a_conversation_too_long_to_compact_is_answered_but_not_reported(
+    sentry_events: list[dict[str, Any]], code: str
+) -> None:
+    reply = await _prompt_failing_with(
+        PublicError(
+            code=code,
+            message="compaction summary and required continuation context cannot "
+            "fit the configured token threshold",
+        )
+    )
+
+    assert isinstance(reply, CompactionError)
+    assert reply.data == {"reason": code}
+    assert "Start a new session" in str(reply)
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_compaction_summary_is_answered_but_not_reported(
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    reply = await _prompt_failing_with(
+        PublicError(
+            code="invalid_compaction_summary",
+            message="compaction response contained malformed <summary> delimiters",
+            details={"reason": "malformed_delimiters"},
+        )
+    )
+
+    assert isinstance(reply, CompactionError)
+    assert reply.data == {"reason": "invalid_compaction_summary"}
+    assert "Send your message again" in str(reply)
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "exception_type"),
+    [
+        ("[Errno -3] Temporary failure in name resolution", "ConnectError"),
+        ("All connection attempts failed", "ConnectError"),
+        (
+            "Timed out connecting to the model provider (ConnectTimeout).",
+            "ConnectTimeout",
+        ),
+        ("The model request failed (ReadError).", "ReadError"),
+        ("Server disconnected without sending a response.", "RemoteProtocolError"),
+        (
+            "peer closed connection without sending complete message body "
+            "(incomplete chunked read)",
+            "RemoteProtocolError",
+        ),
+        (
+            "Model stream ended with the error finish reason.",
+            "IncompleteProviderStream",
+        ),
+        (
+            "Model stream from basalt (nano) ended with the error finish reason.",
+            "IncompleteProviderStream",
+        ),
+    ],
+)
+async def test_a_turn_cut_off_from_the_model_api_is_answered_but_not_reported(
+    sentry_events: list[dict[str, Any]], message: str, exception_type: str
+) -> None:
+    reply = await _prompt_failing_with(
+        PublicError(
+            code=TurnErrorCode.BACKEND_ERROR,
+            message=message,
+            details={"provider": "mistral", "exceptionType": exception_type},
+        )
+    )
+
+    assert isinstance(reply, InternalError)
+    assert str(reply) == message
+    assert sentry_events == []
+
+
+def _journal_denied(path: Path) -> PublicError:
+    # The app server answers a turn's unhandled OSError with its type and `str`.
+    return PublicError(
+        code="PermissionError", message=f"[Errno 13] Permission denied: {str(path)!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_turn_denied_its_journal_in_the_vibe_home_on_windows_is_named_not_reported(
+    sentry_events: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("vibe.acp.exceptions.is_windows", lambda: True)
+    journal = get_vibe_home() / "logs" / "session" / "unified" / "s1" / "journal"
+    segment = journal / "0000000000000001.jsonl"
+
+    reply = await _prompt_failing_with(_journal_denied(segment))
+
+    assert isinstance(reply, VibeHomeAccessDeniedError)
+    assert reply.data == {
+        "reason": "vibe_home_access_denied",
+        "path": str(segment),
+        "vibeHome": str(get_vibe_home()),
+    }
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("windows", [True, False])
+async def test_a_turn_denied_a_file_is_still_reported_unless_it_is_the_windows_vibe_home(
+    sentry_events: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    windows: bool,
+) -> None:
+    monkeypatch.setattr("vibe.acp.exceptions.is_windows", lambda: windows)
+    path = (tmp_path / "elsewhere.txt") if windows else get_vibe_home() / "x.jsonl"
+
+    reply = await _prompt_failing_with(_journal_denied(path))
+
+    assert isinstance(reply, InternalError)
+    assert len(sentry_events) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "[Errno 28] No space left on device",
+        "[WinError 112] There is not enough space on the disk",
+    ],
+)
+async def test_a_turn_on_a_full_disk_is_answered_but_not_reported(
+    sentry_events: list[dict[str, Any]], message: str
+) -> None:
+    reply = await _prompt_failing_with(PublicError(code="OSError", message=message))
+
+    assert isinstance(reply, InternalError)
+    assert str(reply) == message
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "[Errno 30] Read-only file system: '/home/me/.vibe/.registry'",
+        "[WinError 19] The media is write protected",
+        "[Errno 13] Permission denied: '/home/me/.vibe/config.toml'",
+    ],
+)
+async def test_a_turn_failing_on_another_os_error_is_answered_and_reported(
+    sentry_events: list[dict[str, Any]], message: str
+) -> None:
+    reply = await _prompt_failing_with(PublicError(code="OSError", message=message))
+
+    assert isinstance(reply, InternalError)
+    assert str(reply) == message
+    assert _tags(sentry_events, "vibe_boundary", "turn_error_code") == [
+        {"vibe_boundary": "acp_turn", "turn_error_code": "OSError"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "message", "details"),
+    [
+        (
+            TurnErrorCode.BACKEND_ERROR,
+            "failed",
+            {"exceptionType": "HTTPStatusError", "httpStatus": 504},
+        ),
+        (TurnErrorCode.BACKEND_ERROR, "failed", {"exceptionType": "ReadTimeout"}),
+        (
+            TurnErrorCode.BACKEND_ERROR,
+            "Illegal header value b' x'",
+            {"exceptionType": "RemoteProtocolError"},
+        ),
+        (
+            TurnErrorCode.BACKEND_ERROR,
+            "Model stream from basalt (nano) ended without a finish reason.",
+            {"exceptionType": "IncompleteProviderStream"},
+        ),
+        (
+            TurnErrorCode.BACKEND_ERROR,
+            "Model stream from basalt (nano) produced no chunks.",
+            {"exceptionType": "IncompleteProviderStream"},
+        ),
+        (
+            TurnErrorCode.INCOMPLETE_STREAM,
+            "model stream ended without a finished item",
+            None,
+        ),
+    ],
+)
+async def test_a_turn_failing_on_the_backend_is_still_reported(
+    sentry_events: list[dict[str, Any]],
+    code: TurnErrorCode,
+    message: str,
+    details: dict[str, Any] | None,
+) -> None:
+    await _prompt_failing_with(PublicError(code=code, message=message, details=details))
+
+    assert len(sentry_events) == 1
+
+
+async def _prompt_refused_with(error: ProtocolError, stage: str) -> Exception:
+    account = AccountView(status=AccountStatus.READY)
+    agent, session = _agent_whose_turn_fails(
+        PublicError(message="unused"), AsyncMock(return_value=account)
+    )
+
+    async def act(*_args: Any, **_kwargs: Any) -> AsyncIterator[AppServerEvent]:
+        raise AppServerResponseError(error)
+        yield
+
+    if stage == "prepare":
+        del cast(Any, agent)._prepare_turn_input
+        workspace = cast(Any, session.app_server).resources.workspace
+        workspace.prepare_prompt = AsyncMock(side_effect=AppServerResponseError(error))
+    else:
+        cast(Any, session.app_server).act = act
+    with pytest.raises(Exception) as raised:
+        await agent.prompt(session.id, [TextContentBlock(type="text", text="hi")])
+    return raised.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["prepare", "turn"])
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Too many file mentions: 8 maximum",
+        "Too many image attachments (got 9, max 8).",
+        "Failed to attach file @notes.md: [Errno 13] Permission denied",
+        "Failed to attach image @shot.png: cannot identify image file",
+    ],
+)
+async def test_a_prompt_refused_for_its_user_input_is_answered_as_invalid_params(
+    sentry_events: list[dict[str, Any]], message: str, stage: str
+) -> None:
+    reply = await _prompt_refused_with(
+        ProtocolError(code=ProtocolErrorCode.INVALID_PARAMS, message=message), stage
+    )
+
+    assert isinstance(reply, InvalidRequestError)
+    assert str(reply) == message
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["prepare", "turn"])
+@pytest.mark.parametrize(
+    ("message", "data"),
+    [
+        (
+            "Invalid request parameters",
+            {"errorCount": 1, "issues": [{"path": ["text"], "message": "missing"}]},
+        ),
+        ("Client plugins require tools/call", None),
+        ("Too many file mentions: 8 maximum", {"kind": "unexpected"}),
+    ],
+)
+async def test_a_prompt_refused_for_params_vibe_acp_built_is_still_reported(
+    sentry_events: list[dict[str, Any]],
+    message: str,
+    data: dict[str, Any] | None,
+    stage: str,
+) -> None:
+    reply = await _prompt_refused_with(
+        ProtocolError(
+            code=ProtocolErrorCode.INVALID_PARAMS, message=message, data=data
+        ),
+        stage,
+    )
+
+    assert not isinstance(reply, InvalidRequestError)
+    assert _tags(sentry_events, "vibe_boundary", "acp_method") == [
+        {"vibe_boundary": "acp_request_handler", "acp_method": "session/prompt"}
+    ]
+
+
+def _load_session_without_id(agent: VibeAcpAgent, cwd: str) -> Awaitable[Any]:
+    return agent.load_session(cwd=cwd, session_id="", mcp_servers=[])
+
+
+def _resume_session_without_id(agent: VibeAcpAgent, cwd: str) -> Awaitable[Any]:
+    return agent.resume_session(session_id="", cwd=cwd, mcp_servers=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_handler", [_load_session_without_id, _resume_session_without_id]
+)
+async def test_opening_a_session_without_its_id_is_answered_as_invalid_params(
+    sentry_events: list[dict[str, Any]],
+    tmp_path: Path,
+    request_handler: Callable[[VibeAcpAgent, str], Awaitable[Any]],
+) -> None:
+    agent = _agent_failing_with(RuntimeError("boom"))
+    try:
+        with pytest.raises(RequestError) as raised:
+            await request_handler(agent, str(tmp_path))
+    finally:
+        await agent.close()
+
+    assert raised.value.code == INVALID_PARAMS
+    assert sentry_events == []
+
+
 def _log_exception(
     error: Exception, message: str = "Failed to sync registry skills"
 ) -> None:
@@ -396,3 +717,42 @@ def test_an_unreachable_remote_config_is_not_reported(
     )
 
     assert sentry_events == []
+
+
+def _loop_stopped_by_an_interrupt() -> RuntimeError:
+    try:
+        try:
+            raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            raise RuntimeError("Event loop stopped before Future completed.")
+    except RuntimeError as error:
+        return error
+
+
+@pytest.mark.parametrize(
+    ("error", "reported"),
+    [
+        (_loop_stopped_by_an_interrupt(), 0),
+        (
+            BaseExceptionGroup(
+                "Failed to close the harness process",
+                [KeyboardInterrupt(), asyncio.CancelledError()],
+            ),
+            0,
+        ),
+        (
+            BaseExceptionGroup(
+                "Failed to close the harness process",
+                [asyncio.CancelledError(), RuntimeError("boom")],
+            ),
+            1,
+        ),
+        (RuntimeError("Event loop stopped before Future completed."), 1),
+    ],
+)
+def test_a_shutdown_interrupted_by_a_signal_is_not_reported(
+    sentry_events: list[dict[str, Any]], error: BaseException, reported: int
+) -> None:
+    capture_sentry_exception(error, fatal=True)
+
+    assert len(sentry_events) == reported

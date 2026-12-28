@@ -1,6 +1,6 @@
 //! Steady-state event selection.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::app::Status;
 use crate::{completion_manager, event_handler, turn_summary, ui};
@@ -16,7 +16,11 @@ use super::{EventLoop, LoopExit, QuitReason, REDRAW_INTERVAL};
 use crate::clock;
 
 impl EventLoop {
-    pub(super) async fn steady(&mut self) -> Result<LoopExit> {
+    pub(super) async fn steady(
+        &mut self,
+        timings: &mut crate::startup::StartupRecorder,
+    ) -> Result<LoopExit> {
+        let mut connecting = self.connecting.take();
         let sources = &mut self.sources;
         let input = &mut self.input;
         let shutdown = &mut self.shutdown;
@@ -37,7 +41,8 @@ impl EventLoop {
         loop {
             if self.app.suspend_requested {
                 self.app.suspend_requested = false;
-                suspend_once(&mut self.app, &mut self.terminal, &mut self.terminal_guard)?;
+                suspend_once(&mut self.app, &mut self.terminal, &mut self.terminal_guard)
+                    .context("resume after suspend")?;
                 continue;
             }
             let file = self.app.external_editor_file.take();
@@ -57,19 +62,16 @@ impl EventLoop {
                     &mut deferred_notification,
                     file,
                 )
-                .await?
+                .await
+                .context("take the terminal back from the editor")?
                 {
                     return Ok(LoopExit::Quit(QuitReason::Signal(signal)));
                 }
                 state.redraw_pending = true;
                 continue;
             }
-            // A deferred slash command runs once the turn, compaction or queue ahead of it is done.
-            if crate::commands::submission::flush_pending(
-                &mut self.app,
-                &self.client,
-                &self.config_tx,
-            ) {
+            // Waiting actions run, oldest first, once what holds each back is done.
+            if crate::commands::waiting::flush(&mut self.app, &self.client, &self.config_tx) {
                 state.redraw_pending = true;
             }
             if self.app.approval.has_capacity() && crate::question_app::has_capacity(&self.app) {
@@ -90,6 +92,22 @@ impl EventLoop {
                 // continuously ready, and Ctrl+Z suspension must not leave a
                 // Burst backlog of missed animation ticks.
                 signal = shutdown.wait() => return Ok(LoopExit::Quit(QuitReason::Signal(signal))),
+                result = async { connecting.as_mut().expect("connecting").await }, if connecting.is_some() => {
+                    connecting = None;
+                    let started = result?;
+                    timings.record("child_spawned");
+                    self.client = started.client;
+                    self.server = Some(started.server);
+                    sources.notifications = started.notifications;
+                    self.crash_rx = started.crash_rx;
+                    self.app.credential_client = Some(self.client.clone());
+                    self.app.session.shared_launch = started.shared;
+                    if let Some(line) = self.app.session.shared_launch.as_ref().and_then(|s| s.report.fallback_line()) {
+                        crate::notices::warn(&mut self.app, &line);
+                        state.redraw_pending = true;
+                    }
+                    crate::setup::boot::start(&mut self.app, &self.client, &self.ready_tx, self.show_unready_config, started.pre_initialized);
+                }
                 _ = selection_scroll.tick(), if crate::selection::is_auto_scrolling(&self.app)
                     || crate::mouse::is_track_paging(&self.app) =>
                 {
@@ -105,13 +123,16 @@ impl EventLoop {
                 // before re-entering.
                 _ = redraw_tick.tick(), if state.redraw_pending => {
                     let mouse = self.app.session.startup_config.enable_mouse_capture;
-                    self.terminal_guard.set_mouse_capture(mouse)?;
+                    self.terminal_guard
+                        .set_mouse_capture(mouse)
+                        .context("set mouse capture")?;
                     let (animating, mounting) = redraw_frame(
                         &mut self.app,
                         &self.client,
                         &mut self.terminal,
                         replaying,
-                    )?;
+                    )
+                    .context("draw the frame")?;
                     if mounting {
                         // Slow draws must leave time for input and newer session replies.
                         redraw_tick.reset();
@@ -147,7 +168,7 @@ impl EventLoop {
                         .is_some_and(|child| crate::subagents::is_active(child.status));
                     let active = self.app.view.command_loading
                         || crate::sessions_page::loading_shown(&self.app)
-                        || self.app.compacting
+                        || crate::operation::compacting(&self.app)
                         || subagent_loading
                         || crate::commands::stress::running(&self.app)
                         || matches!(self.app.session.status, Status::Starting | Status::Generating { .. });
@@ -215,14 +236,12 @@ impl EventLoop {
                         state.hand_back(&mut self.held_input);
                         return Ok(LoopExit::NeedsOnboarding { provider, env_key });
                     }
-                    if crate::event_handler::apply_startup_event(
+                    crate::event_handler::apply_startup_event(
                         &mut self.app,
                         &self.client,
                         &self.config_tx,
                         event,
-                    ) {
-                        return Ok(LoopExit::Quit(QuitReason::User));
-                    }
+                    );
                     if self.app.trust.open {
                         // Keys typed at the chat frame must not answer a gate
                         // the user has not seen yet; replay fences still count.
@@ -318,7 +337,7 @@ impl EventLoop {
                         let _ = crate::rail::save_use(&mut self.app);
                     }
                 },
-                changed = self.crash_rx.changed(), if !self.app.server_closed => {
+                changed = self.crash_rx.changed(), if self.server.is_some() && !self.app.server_closed => {
                     if surface_server_close(&mut self.app, changed.is_ok() && *self.crash_rx.borrow()) {
                         state.redraw_pending = true;
                     }

@@ -254,6 +254,50 @@ def image_too_large_message(size: int) -> str:
     )
 
 
+# GIF block layout: the header and logical screen end at byte 13; then image
+# descriptors and extensions follow, each starting with its introducer byte.
+_GIF_SCREEN_END = 13
+_GIF_IMAGE = 0x2C
+_GIF_EXTENSION = 0x21
+_GIF_TRAILER = 0x3B
+ANIMATED_GIF_MESSAGE = (
+    "animated GIFs are not supported by the model; use one frame as a PNG or JPEG"
+)
+
+
+def is_animated_gif(data: bytes) -> bool:
+    """Whether ``data`` is a GIF with more than one frame, which the model refuses."""
+    if not data.startswith((b"GIF87a", b"GIF89a")) or len(data) < _GIF_SCREEN_END:
+        return False
+    pos = _GIF_SCREEN_END
+    if data[10] & 0x80:  # global color table
+        pos += 3 << ((data[10] & 7) + 1)
+    frames = 0
+    while pos < len(data):
+        if data[pos] == _GIF_IMAGE:
+            frames += 1
+            if frames > 1:
+                return True
+            if pos + 10 > len(data):
+                return False
+            flags = data[pos + 9]
+            pos += 10
+            if flags & 0x80:  # local color table
+                pos += 3 << ((flags & 7) + 1)
+            pos += 1  # LZW minimum code size
+        elif data[pos] == _GIF_EXTENSION:  # introducer, then label
+            pos += 2
+        elif data[pos] == _GIF_TRAILER:
+            return False
+        else:  # stray byte between blocks: skip it, as decoders do
+            pos += 1
+            continue
+        while pos < len(data) and data[pos]:  # data sub-blocks
+            pos += data[pos] + 1
+        pos += 1
+    return False
+
+
 def _read_image(
     path: Path, handle: IO[bytes], raw_prefix: bytes, *, mime_type: str
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -266,6 +310,8 @@ def _read_image(
     if len(data) > MAX_IMAGE_BYTES:
         size = max(len(data), os.fstat(handle.fileno()).st_size)
         raise ValueError(f"{path}: {image_too_large_message(size)}")
+    if is_animated_gif(data):
+        raise ValueError(f"{path}: {ANIMATED_GIF_MESSAGE}")
     return {
         "path": str(path),
         "content": f"Image file ({mime_type}, {len(data)} bytes).",
@@ -2513,6 +2559,7 @@ async def collect_bash(
     timeout_seconds: int,
     output_encoding: str = "utf-8",
     timeout_advice: str = "",
+    on_output: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Wait for a spawned command and return its decoded output.
 
@@ -2526,12 +2573,33 @@ async def collect_bash(
     printed until then, with ``timed_out`` set, and its note ends with
     ``timeout_advice``, if any. The process group is always killed, on
     success, timeout or cancellation.
+
+    ``on_output``, when given, receives the output while the command runs, as
+    it is read: stdout and stderr in the order their reads return, each
+    decoded with ``output_encoding`` and whole, as a character split across
+    two reads arrives with the second. Text of one stream that follows the
+    other's unterminated line starts on a line of its own, as the result
+    keeps the streams apart. It sees every byte, also past
+    ``MAX_OUTPUT_BYTES``, and must not raise. The result is the same with or
+    without it.
     """
     stdout = _OutputCapture("stdout")
     stderr = _OutputCapture("stderr")
+    joined = None if on_output is None else _JoinedOutput(on_output)
     readers = asyncio.ensure_future(
         asyncio.gather(
-            _capture(process.stdout, stdout), _capture(process.stderr, stderr)
+            _capture(
+                process.stdout,
+                stdout,
+                None if joined is None else joined.stdout,
+                output_encoding,
+            ),
+            _capture(
+                process.stderr,
+                stderr,
+                None if joined is None else joined.stderr,
+                output_encoding,
+            ),
         )
     )
     exited = asyncio.ensure_future(process.wait())
@@ -2764,13 +2832,57 @@ class _OutputCapture:
         )
 
 
+class _JoinedOutput:
+    """Passes stdout and stderr on to one ``on_output`` as their reads return.
+
+    Text of one stream that follows the other's unterminated line starts on a
+    line of its own: joined bare, the two would show a line the command never
+    printed.
+    """
+
+    def __init__(self, on_output: Callable[[str], None]) -> None:
+        self._on_output = on_output
+        self._last_stream: str | None = None
+        self._ends_line = True
+
+    def stdout(self, text: str) -> None:
+        self._pass_on("stdout", text)
+
+    def stderr(self, text: str) -> None:
+        self._pass_on("stderr", text)
+
+    def _pass_on(self, stream: str, text: str) -> None:
+        switched = self._last_stream is not None and self._last_stream != stream
+        if switched and not self._ends_line:
+            text = f"\n{text}"
+        self._last_stream = stream
+        self._ends_line = text.endswith("\n")
+        self._on_output(text)
+
+
 async def _capture(
-    reader: asyncio.StreamReader | None, capture: _OutputCapture
+    reader: asyncio.StreamReader | None,
+    capture: _OutputCapture,
+    on_output: Callable[[str], None] | None = None,
+    encoding: str = "utf-8",
 ) -> None:
     if reader is None:
         return
+    decoder = (
+        None
+        if on_output is None
+        else codecs.getincrementaldecoder(encoding)(errors="replace")
+    )
     while chunk := await reader.read(65_536):
         capture.feed(chunk)
+        if on_output is not None and decoder is not None:
+            text = decoder.decode(chunk)
+            if text:
+                on_output(text)
+    if on_output is not None and decoder is not None:
+        text = decoder.decode(b"", final=True)
+        if text:
+            on_output(text)
 
 
 def _decode_head(raw: bytes, encoding: str) -> str:

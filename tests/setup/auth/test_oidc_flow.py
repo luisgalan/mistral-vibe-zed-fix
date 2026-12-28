@@ -61,7 +61,15 @@ class FakeStore(OidcCredentialStore):
         self.raw = tokens.model_dump_json()
         self.saved.append(tokens)
 
-    def _clear(self, *, leftovers: bool = True, keep_sealed: bool = False) -> None:
+    def _clear(
+        self,
+        *,
+        leftovers: bool = True,
+        keep_sealed: bool = False,
+        keep_keyring: bool = False,
+        keep_overflow: bool = False,
+        keep_file_primary: bool = False,
+    ) -> None:
         self.raw = None
         self.clears += 1
 
@@ -228,7 +236,6 @@ def isolated_oidc_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
@@ -316,13 +323,6 @@ def test_config_from_env_preserves_exact_issuer_identity(monkeypatch, issuer) ->
     # supplies the optional display-name claims: services/auth/services/oidc_id_token.py.
     assert set(config.scope.split()) == {"openid", "offline_access", "email", "profile"}
     assert config.redirect_uri == "http://127.0.0.1:8766/callback"
-
-
-@pytest.mark.parametrize("enabled", ["0", "false", "FALSE", "no", "NO", "off", "OFF"])
-def test_config_requires_experiment_flag(monkeypatch, enabled) -> None:
-    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", enabled)
-    with pytest.raises(OidcError, match="disabled"):
-        OidcConfig.from_env()
 
 
 @pytest.mark.parametrize(
@@ -1226,6 +1226,8 @@ async def test_cancel_during_login_save_reports_storage_outcome(
         stored[service, username] = password
 
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    if write_fails:
+        monkeypatch.setenv("VIBE_TOKEN_STORE", "keyring")
     monkeypatch.setattr(keyring, "set_password", blocked_write)
     flow.service.store = OidcCredentialStore()
     flow.service.on_attempt_done = lambda attempt, status: outcomes.append(status)
@@ -1253,7 +1255,10 @@ async def test_cancel_during_login_save_reports_storage_outcome(
         assert bool(stored) is not write_fails
         if write_fails:
             assert attempt.error_type == "storage_error"
-            assert ACCESS_TOKEN not in (attempt.detail or "")
+            assert attempt.detail is not None
+            assert "VIBE_TOKEN_STORE=file" in attempt.detail
+            assert "VIBE_TOKEN_STORE=memory" in attempt.detail
+            assert ACCESS_TOKEN not in attempt.detail
         assert callback.closed
         assert all(session.is_closed for session in flow.sessions)
     finally:
@@ -2064,7 +2069,6 @@ _oidc_credentials._cross_process_lock_path = lambda: lock_base
 keyring_utils._should_use_macos_security = lambda: False
 os.environ["VIBE_TOKEN_STORE"] = "keyring"
 os.environ.pop("VIBE_TEST_DISABLE_KEYRING", None)
-os.environ["VIBE_CLI_OIDC_ENABLED"] = "true"
 os.environ["VIBE_CLI_OIDC_ISSUER"] = "https://issuer.example"
 os.environ["VIBE_CLI_OIDC_CLIENT_ID"] = "vibe-public-cli"
 os.environ["VIBE_CLI_OIDC_AUDIENCE"] = "https://api.example"
@@ -2149,19 +2153,17 @@ async def idp_reply(request: httpx2.Request) -> httpx2.Response:
             )
     raise AssertionError(f"Unexpected path: {request.url.path}")
 
-def build_service(*, require_flag: bool = True) -> OidcService:
-    client = OidcClient(OidcConfig.from_env(require_flag=require_flag))
+def build_service() -> OidcService:
+    client = OidcClient(OidcConfig.from_env())
     client.session = lambda: AsyncOAuth2Client(
         client_id="vibe-public-cli",
         token_endpoint_auth_method="none",
         transport=httpx2.MockTransport(idp_reply),
         follow_redirects=False,
     )
-    return OidcService(client, OidcCredentialStore(), require_flag=require_flag)
+    return OidcService(client, OidcCredentialStore())
 
-OidcService.from_env = classmethod(
-    lambda cls, *, require_flag=True: build_service(require_flag=require_flag)
-)
+OidcService.from_env = classmethod(lambda cls: build_service())
 """
 
 
@@ -2655,8 +2657,9 @@ async def test_callback_port_in_use_surfaces_actionable_error_and_bind_reason(
     assert attempt.error_reason == "callback_bind_error"
     assert attempt.detail == (
         "Port 8766 for the local sign-in callback is already in use; "
-        "close the program using it, or set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
+        "close the program using it and try again"
     )
+    assert "VIBE_CLI_OIDC_FLOW=device" not in attempt.detail
     assert "secret-os-bind-detail" not in attempt.detail
     assert all(session.is_closed for session in flow.sessions)
     assert all(callback.closed for callback in flow.callbacks)
@@ -2729,7 +2732,7 @@ async def test_callback_real_port_collision_surfaces_actionable_error(
         assert attempt.error_reason == "callback_bind_error"
         assert attempt.detail is not None
         assert f"Port {busy_port}" in attempt.detail
-        assert "VIBE_CLI_OIDC_FLOW=device" in attempt.detail
+        assert "already in use" in attempt.detail
         assert all(session.is_closed for session in flow.sessions)
     finally:
         blocker.close()
@@ -2755,10 +2758,8 @@ async def test_callback_non_busy_os_error_surfaces_bind_detail_and_reason(
     assert attempt.status == "failed"
     assert attempt.error_type == "unexpected_error"
     assert attempt.error_reason == "callback_bind_error"
-    assert attempt.detail == (
-        "Could not open the local sign-in callback on port 8766; "
-        "set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
-    )
+    assert attempt.detail == "Could not open the local sign-in callback on port 8766"
+    assert "VIBE_CLI_OIDC_FLOW=device" not in attempt.detail
     assert "secret-os-permission-detail" not in attempt.detail
     assert all(session.is_closed for session in flow.sessions)
     assert all(callback.closed for callback in flow.callbacks)
@@ -2795,9 +2796,10 @@ async def test_callback_windows_busy_port_and_unparseable_redirect_uri_fallback(
     assert attempt.status == "failed"
     assert attempt.error_type == "unexpected_error"
     assert attempt.error_reason == "callback_bind_error"
-    assert attempt.detail is not None
-    assert "Port 8766" in attempt.detail
-    assert "VIBE_CLI_OIDC_FLOW=device" in attempt.detail
+    assert attempt.detail == (
+        "Port 8766 for the local sign-in callback is already in use; "
+        "close the program using it and try again"
+    )
     assert "secret-win-bind-detail" not in attempt.detail
 
     bad_config = OidcConfig(
@@ -2817,7 +2819,7 @@ async def test_callback_windows_busy_port_and_unparseable_redirect_uri_fallback(
     assert attempt_bad_port.error_reason == "callback_bind_error"
     assert attempt_bad_port.detail == (
         "The local sign-in callback port is already in use; "
-        "close the program using it, or set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
+        "close the program using it and try again"
     )
     assert "secret-win-bind-detail" not in attempt_bad_port.detail
 
@@ -2886,3 +2888,121 @@ async def test_oidc_login_always_persists_ignore_shell_api_key(
         source=AuthMechanismSource.EXPLICIT,
         ignore_shell_api_key=True,
     )
+
+
+def test_record_attempt_failure_surfaces_storage_error_message_or_fallback() -> None:
+    attempt = OidcAttempt(attempt_id="attempt-1", flow="browser")
+    _oidc_service._record_attempt_failure(
+        attempt,
+        OidcStorageError(
+            "Could not save OIDC credentials to keyring: "
+            "macOS Keychain is locked or unavailable (common over SSH); "
+            "unlock it in Keychain Access or run 'security unlock-keychain' "
+            "and retry"
+        ),
+    )
+    assert attempt.status == "failed"
+    assert attempt.error_type == "storage_error"
+    assert attempt.error_reason == "storage_error"
+    assert attempt.detail == (
+        "Could not save OIDC credentials to keyring: "
+        "macOS Keychain is locked or unavailable (common over SSH); "
+        "unlock it in Keychain Access or run 'security unlock-keychain' and retry"
+    )
+
+    empty_attempt = OidcAttempt(attempt_id="attempt-2", flow="browser")
+    _oidc_service._record_attempt_failure(empty_attempt, OidcStorageError(""))
+    assert empty_attempt.status == "failed"
+    assert empty_attempt.error_type == "storage_error"
+    assert empty_attempt.error_reason == "storage_error"
+    assert (
+        empty_attempt.detail
+        == "OIDC sign-in failed; check issuer, client registration, and token storage availability"
+    )
+
+
+@pytest.mark.asyncio
+async def test_browser_flow_surfaces_macos_keychain_guidance_in_attempt_detail(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.setup.auth import _oidc_credentials
+    from vibe.utils.token_store import TOKEN_STORE_ENV_VAR, reset_token_store_state
+
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    for var in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    reset_token_store_state()
+    _oidc_credentials.clear_oidc_token_cache()
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "darwin")
+    monkeypatch.setattr(_oidc_credentials, "is_windows", lambda: False)
+
+    def _fail_set(service: str, username: str, password: str) -> None:
+        raise KeyringError(
+            "raw-os-detail /Users/alice/Library/Keychains " + ACCESS_TOKEN
+        )
+
+    monkeypatch.setattr(keyring, "set_password", _fail_set)
+    flow.service = OidcService(flow.client, OidcCredentialStore())
+
+    attempt = await flow.login()
+
+    assert attempt.flow == "browser"
+    assert attempt.status == "failed"
+    assert attempt.error_type == "storage_error"
+    assert attempt.error_reason == "storage_error"
+    assert attempt.detail == (
+        "Could not save OIDC credentials to keyring: "
+        "macOS Keychain is locked or unavailable (common over SSH); "
+        "unlock it in Keychain Access or run 'security unlock-keychain' "
+        "and retry (in the CLI, you can also set VIBE_TOKEN_STORE=file to "
+        "store tokens in a 0600 file under $VIBE_HOME instead, or "
+        "VIBE_TOKEN_STORE=memory for the current process)"
+    )
+    assert "raw-os-detail" not in attempt.detail
+    assert "/Users/alice" not in attempt.detail
+    assert ACCESS_TOKEN not in attempt.detail
+    assert REFRESH_TOKEN not in attempt.detail
+
+
+@pytest.mark.asyncio
+async def test_validated_tokens_preserves_v1_wire_schema(flow: Flow) -> None:
+    """Serialized ``OidcTokens`` keeps the exact v1 field set so older Vibe
+    processes enforcing ``extra='forbid'`` can still read updated bundles.
+    """
+    expected_v1_fields = {
+        "version",
+        "issuer",
+        "client_id",
+        "audience",
+        "subject",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "expires_at",
+        "nonce",
+        "id_token_expires_at",
+        "tenant",
+        "session_id",
+    }
+    session = flow.client.session()
+    async with cast(httpx2.AsyncClient, session):
+        metadata = await flow.client.discover(session)
+        initial = await flow.client.validated_tokens(
+            session, metadata, flow.issuer.token_response(), nonce="expected-nonce"
+        )
+        assert set(json.loads(initial.model_dump_json())) == expected_v1_fields
+
+        refreshed = await flow.client.validated_tokens(
+            session,
+            metadata,
+            {
+                **flow.issuer.token_response(),
+                "access_token": "access-2",
+                "refresh_token": "ref-2",
+            },
+            previous=initial,
+        )
+        assert set(json.loads(refreshed.model_dump_json())) == expected_v1_fields
+        assert refreshed.session_id == initial.session_id

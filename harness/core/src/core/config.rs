@@ -81,6 +81,11 @@ pub(crate) struct ToolGroupDefinition {
     pub icon_url: Option<String>,
     #[serde(default)]
     pub tools: Vec<ProvidedToolDefinition>,
+    /// The group's skills. `## Skill catalog` does not list them:
+    /// `search_tool_functions` lists them with the group's connector entry, while the group has
+    /// tools the model can call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<skills::SkillDefinition>,
 }
 
 impl ToolGroupDefinition {
@@ -96,6 +101,9 @@ impl ToolGroupDefinition {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TurnSettings {
+    /// Operator override of the default carry share, in percent of remaining input room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_compaction_context_percent: Option<u8>,
     pub max_iterations: Option<u32>,
     /// How many tool calls in a row, counting identical parallel calls one by one, may fail the
     /// same tool call the same way before Core completes the Turn with `repeated_tool_failure`.
@@ -236,6 +244,15 @@ pub(crate) enum InputModality {
 }
 
 impl ModelFacts {
+    /// These facts without the image limit: the facts a request's size and a model
+    /// switch depend on.
+    pub(crate) fn without_image_limit(&self) -> Self {
+        Self {
+            max_images: None,
+            ..self.clone()
+        }
+    }
+
     fn validate(&self) -> Result<(), CoreError> {
         validate_input_modalities(
             "settings.context.model_facts.input_modalities",
@@ -439,6 +456,16 @@ pub(crate) fn validate_settings(settings: &HarnessSettings) -> Result<(), CoreEr
             "settings.turn.max_identical_tool_failures must be greater than zero",
         ));
     }
+    if settings
+        .turn
+        .post_compaction_context_percent
+        .is_some_and(|percent| percent > 100)
+    {
+        return Err(CoreError::invalid_configuration(
+            "settings.turn.post_compaction_context_percent",
+            "post-compaction context percent must be between 0 and 100",
+        ));
+    }
     settings.turn.output_limit_recovery.validate()?;
     settings.context.validate()?;
     settings.context.notifications.validate()?;
@@ -451,6 +478,7 @@ pub(crate) fn validate_settings(settings: &HarnessSettings) -> Result<(), CoreEr
         ));
     }
     settings.tools.large_output.validate()?;
+    settings.tools.command_environment.validate()?;
     if let Some(bash_timeout) = &settings.tools.bash_timeout {
         bash_timeout.validate()?;
     }
@@ -921,6 +949,7 @@ mod tests {
                 description: String::new(),
                 metadata: None,
                 icon_url: None,
+                skills: Vec::new(),
                 tools: vec![direct_tool("choose")],
             },
             ToolGroupDefinition {
@@ -928,6 +957,7 @@ mod tests {
                 description: String::new(),
                 metadata: None,
                 icon_url: None,
+                skills: Vec::new(),
                 tools: vec![direct_tool("choose")],
             },
         ];
@@ -942,6 +972,7 @@ mod tests {
             description: String::new(),
             metadata: None,
             icon_url: None,
+            skills: Vec::new(),
             tools: vec![direct_tool("bash")],
         }];
         assert_eq!(
@@ -957,6 +988,7 @@ mod tests {
                 description: String::new(),
                 metadata: None,
                 icon_url: None,
+                skills: Vec::new(),
                 tools: vec![direct_tool("skill")],
             }];
             skill_config

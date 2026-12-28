@@ -225,15 +225,15 @@ log_level = "WARNING"  # Optional. DEBUG | INFO | WARNING | ERROR | CRITICAL —
 bypass_tool_permissions = false    # Skip tool approval prompts
 outside_workdir = "ask"            # Outside-workdir file/shell access: "ask" prompts, "deny" refuses with a tool error
 worktree_copy_on_write = true      # macOS/Linux: clone new worktrees of a trusted repo from a template checkout (APFS, Btrfs, XFS reflink); sets extensions.worktreeConfig in the repo
-enable_model_catalog = true        # List the models of Mistral's model catalog (needs a Mistral API key or sign-in); false keeps the built-in models
+enable_model_catalog = true        # List the models of Mistral's model catalog (needs a Mistral API key or sign-in); false keeps the built-in models. A server off Mistral's public API (self-hosted, private cloud, or the server a Desktop sign-in moved the session to) without a catalog (404, e.g. MAIS 2026.11) gets the list from its /v1/models instead, listing every chat model it lists and defaulting to the first model with function calling, largest context first, that answers a one-token probe completion (verdicts cached like the fast-model probe; none answering: the largest context); with no such model, the built-in models stay
 enable_builtin_models = true       # Offer Mistral Large 4 when the model catalog lists none; false (e.g. a self-hosted deployment that does not serve it) leaves only your [[models]] entries, and a config left with no model fails with "No models are configured"
-enable_pr_monitoring = true        # Track the PRs/MRs the session or its subagents create or check out with gh/glab, and the one of the branch it continues in a linked git worktree, including one it starts in or moves to (not a fork's PR of the same branch name); keep their status fresh. One opened by hand or by a script is tracked only as the PR of a linked worktree's branch; a main checkout's branch is not looked up. The agent adds one it cannot see (opened by a script, a skill, `gh api` or the browser, or one you ask it to review or follow) with `attach_pull_request` and removes one with `detach_pull_request`, GitHub only, turning on no automation
+enable_pr_monitoring = true        # Track the PRs/MRs the session or its subagents create or check out with gh/glab, in a shell command or one they run in the background (there, a checkout only by URL), and the open or draft one of the branch it continues in a linked git worktree, including one it starts in or moves to (not a merged or closed one, nor a fork's PR of the same branch name); keep their status fresh. One opened by hand or by a script is tracked only as the PR of a linked worktree's branch; a main checkout's branch is not looked up. The agent adds one it cannot see (opened by a script, a skill, `gh api` or the browser, or one you ask it to review or follow) with `attach_pull_request` and removes one with `detach_pull_request`, GitHub only, in the CLI and Desktop but not in `vibe -p` or vibe-acp; adding one turns on no automation, and removing one turns off the session's own automations for it but changes nothing on GitHub
 pr_auto_fix_new_prs = false        # Vibe Desktop, with PR auto-fix offered: turn auto-fix on for each GitHub PR a session creates, or whose branch (opened by you) it continues, in its own linked git worktree, unless another session already auto-fixes it (not the PR of a worktree it only started in or moved to: that one is listed only); applied once per PR, its own switch decides after
 pr_auto_merge_new_prs = false      # Same PRs and conditions: turn auto-merge on at GitHub, once the PR is ready for review (a draft waits); GitHub still decides, so a repository that does not allow auto-merge keeps it off
 pr_archive_on_merge_new_prs = false # Same PRs and conditions: turn "archive session after merge" on
 wake_on_process_end = false        # Vibe Desktop, experimental: an idle session wakes with the result when one of its own background processes completes or fails (not a subagent's, nor one stopped by hand); pressing Stop holds wake-ups until you write again
 system_prompt_id = "cli"          # System prompt: "cli" or custom .md filename
-enable_telemetry = true
+enable_telemetry = true           # Usage telemetry and crash reports (never sent to a self-hosted deployment); a crash before the config loads waits in ~/.vibe/crash-reports/ until a launch from the same working directory, with the same --agent and VIBE_* environment, loads it, then is sent; a launch whose crash reports are off, for any reason, deletes every folder's held reports unsent; --continue and --resume keep nothing
 enable_update_checks = true       # Daily update check (uv or PyPI); prompts on next launch when a newer release exists
 enable_notifications = true
 keep_awake = false                # Prevent idle sleep while a turn runs or waits for an approval/question (caffeinate, systemd-inhibit idle lock, SetThreadExecutionState); display sleep and lid close still apply; applies at once, mid-turn too; Vibe Desktop sessions follow Desktop's own setting
@@ -269,27 +269,42 @@ active_tts_model = "voxtral-tts"
 ### OpenTelemetry Tracing
 
 Set `enable_otel = true` to export traces for agent, model, and tool operations
-over OTLP/HTTP. `enable_telemetry` must also be enabled. With no explicit
-endpoint, Vibe derives the telemetry endpoint and API key from the configured
+over OTLP/HTTP. `enable_telemetry` must also be enabled (and tracing is still
+disabled when `VIBE_DISABLE_EXTERNAL_MONITORING=1`). With no explicit
+endpoint, Vibe derives the telemetry endpoint and credential from the configured
 Mistral provider, except public regional API hosts that do not serve telemetry.
 
 To use another collector, set `otel_endpoint` to its base URL; Vibe appends
-`/v1/traces`. Configure custom-collector authentication through the standard
-`OTEL_EXPORTER_OTLP_*` environment variables.
+`/v1/traces`. Configure authentication for non-Mistral custom collectors through
+the standard `OTEL_EXPORTER_OTLP_*` environment variables (ambient OTLP headers
+are stripped when exporting to default or Mistral endpoints).
 
-Only Sessions on the target runtime (`experimental_target_runtime`, an
-experimental runtime for new Sessions, off by default) export spans; Sessions on
-the local runtime export none. Each Turn is one trace: an
-`invoke_agent mistral-vibe` span over its `chat <model>` and
-`execute_tool <tool>` spans, with the prompts, answers, tool arguments and
-results, as `service.name = mistral-vibe`. A subagent's Turns join the trace
-of the root Turn whose spawn started them. A Session reads its destination
-(endpoint, credential, redaction) when it opens. Turning either setting off
-stops the export from the next Turn; turning it on applies when the Session is
-reopened. One app server process sends spans to one destination, the first one
-a Session opened with: a Session whose config names another `otel_endpoint` or
-`otel_redaction`, or, without `otel_endpoint`, another Mistral server or API
-key, is not exported, with a warning in the log, until Vibe restarts.
+Sessions on both the local and target runtimes export spans when enabled, using
+the same opt-in settings, destination, and redaction configured at app-server
+startup. Each Turn is one trace: an `invoke_agent mistral-vibe` span over its
+`chat <model>` and `execute_tool <tool>` spans, with the prompts, answers, tool
+arguments and results, as `service.name = mistral-vibe`. On the target runtime,
+a subagent's Turns join the trace of the root Turn whose spawn started them; on
+the local runtime, each subagent Turn starts its own trace linked to its parent
+via `mistral.conversation.parent.id`.
+
+One app server process owns a single isolated OTLP pipeline configured once at
+startup from process-level config (user config, `config.d`, environment
+variables, local managed config, and cached admin config); project-level
+`otel_endpoint` overrides are ignored. Per-Turn export is gated on each
+Session's effective `enable_telemetry`, `enable_otel`, and `otel_redaction`
+settings (including live admin policy and config overrides), so turning either
+setting off stops export from the next Turn. Enabling tracing
+(`enable_telemetry` and `enable_otel`) after startup or changing
+`otel_endpoint`, `otel_redaction`, or credentials requires restarting Vibe; if a
+Session's effective `otel_endpoint` differs from the process destination, Vibe
+logs a warning once and continues exporting to the process destination until
+restart, and if a Session requests a stricter `otel_redaction` than the process
+pipeline, Vibe logs a warning once and skips export until restart.
+In Vibe Desktop (`--multiplex`), the app server never exports to the default
+Mistral telemetry endpoint using ambient CLI credentials (an explicit
+`otel_endpoint` is required) and disables OTel if a cached admin config exists
+whose key cannot be resolved at startup.
 
 `otel_redaction` controls client-side span attribute redaction: `default`
 redacts sensitive values, `strict` redacts sensitive attributes entirely, and
@@ -324,9 +339,11 @@ env_http_headers = { "x-project-id" = "MISTRAL_PROJECT_ID" }  # optional headers
 emits_finish_reason = false  # set false for OpenAI-compatible endpoints that end
                              # streams without a finish reason; avoids spurious
                              # "incomplete stream" errors and retries (default true)
-tool_result_images = true  # set true for OpenAI-compatible endpoints that take
-                           # images in a tool message; off, tool results send
-                           # `[Image]` instead of each image (default false)
+tool_result_images = true  # whether tool messages carry images (default on);
+                           # a model that reads no images gets `[Image]`; set
+                           # or default, an endpoint that refuses any image in
+                           # a tool message gets `[Image]` from then on; false
+                           # always sends `[Image]` instead of each image
 
 [[providers]]
 name = "gateway"
@@ -506,9 +523,13 @@ runs under Vibe. Commands in a sandbox use the sandbox's own environment.
 POSIX `bash` reads permissions, allowlists, and denylists from `[tools.bash]`.
 Allowlisted shell readers also apply `sensitive_file_patterns` (the `.env`
 family by default) and require file-scoped approval before reading a match.
+The path operands of `git diff`, `git log` and `git show`, including the path
+of a `<rev>:<path>` operand, count as reads, also after value-less global
+options such as `--no-pager`. Their `-L` and `--stdin` options, and pathspecs with wildcards or
+`attr:` magic, require approval for the exact command.
 Wrappers such as `env`, `nice`, `nohup`, `stdbuf`, `time` and `timeout` are read
-through to the command they run. Recursive readers, dynamic, brace-expanded or
-unsupported-glob operands, opaque interpreters (`sh -c`, `xargs`), sensitive
+through to the command they run. Recursive readers, `diff` or `git diff` given
+two directories, dynamic, brace-expanded or unsupported-glob operands, opaque interpreters (`sh -c`, `xargs`), sensitive
 reads after a `cd` and reads after an opaque directory change require approval
 for the exact command. PowerShell readers distinguish wildcard `-Path` from
 literal `-LiteralPath`; ambiguous reader options, interpreter invocations and
@@ -529,10 +550,21 @@ Vibe detects `-exec`, `-execdir`, `-ok`, and `-okdir` predicates and will
 prompt for user permission before running the command.
 
 **Outside paths:** a shell command naming a path outside the working directory
-(`cat /etc/hosts`, `ls ../other`, or a workdir symlink pointing out such as
-`cat link`) asks for that path, even when the command is allowlisted or the
+(`cat /etc/hosts`, `ls ../other`, `git diff /dev/null ../notes.txt`, or a
+workdir symlink pointing out such as `cat link`) asks for that path, even when the command is allowlisted or the
 shell is `permission = "always"`; `outside_workdir = "deny"` refuses it instead.
 `/dev/null` and the standard streams do not count.
+
+**Passwords:** under every approval policy, auto-approve included, Vibe refuses
+a shell command where `sudo` reads its password from standard input (`sudo -S`,
+`--stdin`), even behind a wrapper Vibe cannot read; a command or background
+start that sets `SUDO_ASKPASS`; and the start of a background process, or a
+command typed into one, that would wait at a `sudo`, `doas`, `su`, `pkexec` or
+`run0` password prompt only the agent could answer. `sudo -n`, `doas -n`,
+`pkexec --disable-internal-agent`, `run0 --no-ask-password`, `sudo -A` with the
+user's own `SUDO_ASKPASS`, and a plain foreground `sudo` command are not refused: they ask like any sensitive
+command, and under auto-approve they run, succeeding only where no password is
+needed or the user types it.
 
 #### File Tool Permission Resolution
 
@@ -554,8 +586,10 @@ allowlist can still auto-approve access to directories outside the project.
 #### Outside-Workdir Access
 
 `outside_workdir` covers file and shell calls reaching outside the working
-directory and its `--add-dir` directories: `"ask"` (default) prompts, `"deny"`
-refuses with a tool error and the turn continues. Set it globally or per tool:
+directory, its `--add-dir` directories and all Vibe worktrees of the same
+repository (`$VIBE_HOME/worktrees/<repo>-<hash>/`): `"ask"` (default) prompts,
+`"deny"` refuses with a tool error and the turn continues. Set it globally or
+per tool:
 
 ```toml
 outside_workdir = "deny"
@@ -644,12 +678,25 @@ Otherwise the server uses OAuth and starts browser login by default. Pass
 Use `vibe mcp remove <name>` to remove a server from the user configuration;
 stored OAuth credentials are deleted when available.
 
+OAuth login waits up to 5 minutes for the user to sign in and approve access
+in their browser. When you run it for the user, first tell them a browser
+window will open for them to sign in, start the command as a background
+process, and pass on the URL it prints after `Open this URL in your browser:`
+right away. Then wait for the process to end and tell the user whether it
+printed `OAuth login completed.`; on failure, offer to run it again.
+
 `vibe mcp add NAME --url URL` adds remote servers, including static
 authentication with `--api-key-env`, `--api-key-header`, `--api-key-format`,
 and repeatable `--header NAME=VALUE`.
 Add local standard input/output (stdio) servers with
 `vibe mcp add NAME --transport stdio --command COMMAND`, repeatable
 `--arg VALUE` (use `--arg=-y` for flags), and `--env NAME=VALUE`.
+A stdio server starts in its `cwd`, else the session folder. A relative
+`cwd` is taken under the root of the project whose `.vibe/config.toml`
+declares the server, else under the session folder. A `command` written as a
+relative path (`./mcp.sh`) names a file in that folder: a missing file is
+reported as "was not found in its working folder", and one without
+`chmod +x` as "was found in its working folder ... but it cannot run".
 A string stdio `command` is split into words like a shell line; on native
 Windows a backslash is a path separator, not an escape, so quote a path that
 contains spaces: `command = '"C:\Program Files\tool\tool.exe" --stdio'`.
@@ -701,6 +748,14 @@ scopes = ["read", "write"]
 # Optional: client_metadata_url = "https://example.com/client-metadata.json"
 # Optional: redirect_port = 47823
 ```
+
+The agent sees only MCP server names up front and finds their tools through
+tool search. Set a server's optional `prompt` to say what it is for, in the
+words users ask with (`prompt = "Incidents, on-call schedules and paging"`):
+it replaces the default "Tools provided by MCP server <name>." description,
+tool search matches it, and the agent sees it as guidance once one of the
+server's tools is found in a turn. To make the agent reach for a niche server
+reliably, say in `AGENTS.md` which server to use for which requests.
 
 HTTP MCP servers can use either static auth or OAuth:
 
@@ -761,17 +816,21 @@ generate_titles = true            # Background LLM session titles; false uses th
 
 Browser sign-in lets users authenticate through the browser during onboarding.
 Signing into Mistral's default cloud console (`console.mistral.ai`) uses OIDC
-by default on macOS and Linux (including the device authorization flow over SSH
-/ headless Linux) instead of minting a long-lived API key; on Windows, default
-sign-in temporarily uses the API-key browser flow unless
-`VIBE_CLI_OIDC_ENABLED=1` is set. Existing API-key setups (keys saved in
+by default (including the device authorization flow over SSH, on headless Linux,
+or automatically when the local callback port cannot be bound; set
+`VIBE_CLI_OIDC_FLOW=browser` to opt out of automatic device fallback or
+`VIBE_CLI_OIDC_FLOW=device` to force device sign-in) instead of minting a
+long-lived API key. When OIDC is active, `vibe --setup` also exposes
+**Sign in with a device code** directly alongside **Launch browser** and
+**Use an API key** (highlighting the auto-detected default), and pressing `d`
+on any browser OIDC waiting screen (onboarding/`--setup`, migration, or 401
+recovery) cancels the in-flight browser attempt and switches to device-code
+sign-in in place. Existing API-key setups (keys saved in
 the OS keyring or `$VIBE_HOME/.env`, or an explicit `MISTRAL_API_KEY` shell
 variable), third-party providers, and custom/on-prem consoles continue using
-their existing authentication unchanged; set `VIBE_CLI_OIDC_ENABLED=0` (or
-`false`/`no`/`off`) to revert default Mistral sign-in to the legacy API-key
-browser flow. Interactive CLI and `vibe-acp` setup also allows choosing
-**Use an API key** directly as a fallback even while OIDC is enabled,
-persisting `api_key` in `$VIBE_HOME/auth_mechanism.json`. Every explicit OIDC sign-in (through `vibe --setup`, soft
+their existing authentication unchanged. Interactive CLI and `vibe-acp` setup also allows choosing
+**Use an API key** directly as a fallback,
+persisting `api_key` in `$VIBE_HOME/auth_mechanism.json`. Every explicit OIDC sign-in (through `vibe --setup`, `/login`, in-app recovery, soft
 migration, or ACP) records `ignore_shell_api_key: true` in
 `$VIBE_HOME/auth_mechanism.json` so interactive `vibe` and `vibe-acp` stay on
 OIDC even if `MISTRAL_API_KEY` is exported in the shell now or added later for
@@ -881,11 +940,10 @@ memory, without writing `config.toml`: a Mistral provider whose `api_base` is on
 
 Interactive setup can target a Mistral-compatible deployment instead of the
 default `console.mistral.ai` / `api.mistral.ai`. The final credential is always a
-Mistral API key. On the auth-method screen choose the recommended sign-in option
-(**Launch browser** by default, or **Sign in with a device code** when OIDC
-device flow is active for Mistral AI), then pick **Other** on the sign-in-target
-screen and enter a login domain — **Other** always uses browser sign-in rather
-than a device code. This sets `browser_auth_base_url` (the entered domain) and
+Mistral API key. On the auth-method screen choose **Launch browser** (or the
+recommended sign-in option during first-time onboarding), then pick **Other** on
+the sign-in-target screen and enter a login domain — **Other** always uses
+browser sign-in rather than a device code. This sets `browser_auth_base_url` (the entered domain) and
 derives `browser_auth_api_base_url` (`DOMAIN/api`). The overridden `mistral`
 provider is persisted to user config so subsequent runs reuse it, unless the
 domain is the one `console_base_url` already gives.
@@ -1279,14 +1337,20 @@ Every session runs one agent and one approval policy, chosen independently:
 ### Approval policies
 
 - **ask**: Requests approval for tool executions
-- **accept-edits**: Default policy; auto-approves file edits but asks for other tools
+- **accept-edits**: Default policy; auto-approves file edits but asks for other tools.
+  Edits of files that decide what runs later, such as `.vibe/config.toml` or
+  `.vibe/hooks.toml`, still ask every time.
 - **smart-approve**: A classifier auto-runs the calls it judges safe and asks for
   the risky ones (shown once your account has it, or when chosen explicitly)
   On its prompt, "Allow for remainder of this session" remembers the class of
   call it names, e.g. reading files under a folder or commands starting with
   `grep`. Risky calls, such as writes to protected files and force pushes,
   still ask every time.
-- **auto-approve**: Auto-approves all tool calls
+- **auto-approve**: Auto-approves all tool calls, except those handing sudo a
+  password
+
+On an approval prompt, an edit inside the workspace can be allowed for the
+session only, never saved: use accept-edits to auto-approve edits.
 
 A file in `~/.vibe/agents/` (or an org-managed agents directory) named after a
 policy (`accept-edits.toml`, ...) overrides that policy. A project's
@@ -1303,8 +1367,8 @@ The built-in `lean` agent was removed. A config whose `default_agent` is still
 An agent never picks or implies an approval policy: a session runs the policy
 you choose, else `default_approval_policy`. An agent file may set only what the
 agent is: `instructions`, `display_name`, `description`, its model
-(`active_model`, `models`, `providers`, `allowed_models`, `compaction_model`,
-`vision_model`, `auto_compact_threshold`), `enabled_tools`/`disabled_tools`,
+(`active_model`, `thinking`, `models`, `providers`, `allowed_models`,
+`compaction_model`, `vision_model`, `auto_compact_threshold`), `enabled_tools`/`disabled_tools`,
 skills (`enabled_skills`, `disabled_skills`, `skill_paths`), `system_prompt_id`
 and `system_prompt_behavior`, and per tool the shell timeouts
 (`default_timeout`, `max_timeout_seconds`) and a `permission` of `ask` or
@@ -1318,8 +1382,12 @@ session's.
 
 ### Subagents
 
-- **explore**: Read-only codebase exploration subagent with grep, file reading,
-  and skill loading. Spawned by the model, not selectable by the user.
+- **explore**: Read-only codebase exploration subagent: it reads files, lists
+  folders and loads skills. It cannot use shell, write or edit tools, so it
+  finds text by reading files, not by searching them. Spawned by the model, not
+  selectable by the user. `disabled_agents = ["explore"]` turns it off, and so
+  does an `enabled_agents` list that names a primary agent but not `explore`; a
+  subagent file named `explore.toml` replaces it.
 
 Custom agents are TOML files in `~/.vibe/agents/NAME.toml`. One with
 `agent_type = "subagent"` is a custom subagent the model can spawn. It can load
@@ -1335,18 +1403,18 @@ the session's tools. Approvals given to a subagent's prompts apply to the whole
 session. Under `--auto-approve`, a subagent's calls run without consulting
 allowlists or denylists, like the main agent's; a tool its profile sets to
 `never` stays refused.
-The model sees the name and `description` of each custom subagent from
-`~/.vibe/agents/` or `.vibe/agents/` in its system prompt, and can list every
-subagent, plugin ones included, with `agents.list_configs`. A precise
+The model sees the name and `description` of `explore` and of each custom
+subagent from `~/.vibe/agents/` or `.vibe/agents/` in its system prompt, and can
+list every subagent, plugin ones included, with `agents.list_configs`. A precise
 `description` is what makes it delegate unprompted. The system prompt lists at
 most 30 subagents, by name, each description cut to 200 characters on one line,
 and leaves out a name over 100 characters; `agents.list_configs` returns them
 all, in full. The list is set when the session starts: a subagent added or
-changed later shows up in a new session. A session started with no custom or
-plugin subagent, or created before this was available, has neither the list
-nor `agents.list_configs`; start a new session to get them. An older Vibe still
-opens sessions created with the list, without it; a session it saves stays
-without it.
+changed later shows up in a new session. A session started with `explore`
+turned off and no custom or plugin subagent, or created before this was
+available, has neither the list nor `agents.list_configs`; start a new session
+to get them. An older Vibe still opens sessions created with the list, without
+it; a session it saves stays without it.
 To use a custom subagent, the model must spawn it by its agent type
 (`config_name`); a subagent spawned with only a name inherits the main agent's
 configuration.
@@ -1369,6 +1437,27 @@ agent file redefines is ignored for routing. An alias that is unknown, excluded
 by `allowed_models`, or served by a provider the session does not define
 rejects the agent file like the cases above; Vibe never falls back to the
 session's model.
+
+`thinking` sets the level the agent's model runs at, and requires
+`active_model` alongside it: a level pins the model it names, so setting
+`thinking` alone is reported as `agent.thinking_requires_model` and the level
+is ignored rather than pinning whatever model the session runs. The level
+must be one the model offers. On a model with a curated `thinking_levels`,
+any other level is reported as `agent.thinking_unavailable` and ignored, so
+the model's own level applies. The default five levels say nothing about the
+model, so there any standard level (`off`, `low`, `medium`, `high`, `xhigh`,
+`max`) is accepted, and a word that is none of them, a typo for instance, is
+reported the same way. A non-string or empty value is reported as
+`agent.thinking_invalid`. A plugin's subagent file gets the same checks,
+reported as `plugin.agent.thinking_requires_model`,
+`plugin.agent.thinking_unavailable` and `plugin.agent.thinking_invalid`.
+
+While the agent is active, its `thinking` wins over your `config.toml`, the
+project config and the session's thinking picker, and the model runs at that
+level whatever the config set for it. A level picked with `/thinking` or from
+the composer's model menu is accepted and silently has no effect on that
+model; both keep showing the level the agent set. Only managed and admin
+config outrank the agent.
 
 ## Plugins
 
@@ -1593,22 +1682,42 @@ of matching user-invocable skills, with the same scope prefix.
   workers from starting. Non-musl interpreters ignore the variable, including
   invalid values. Set it in the launching environment: values loaded later from
   `$VIBE_HOME/.env` do not control this policy. No `config.toml` setting or CLI flag.
-- `VIBE_CLI_OIDC_ENABLED` - Enable OIDC sign-in for default Mistral CLI and
-  `vibe-acp` authentication (enabled by default on macOS/Linux when unset or
-  empty; disabled by default on Windows until encrypted token storage ships —
-  set e.g. `1` or `true` to enable). Set to `0`, `false`, `no`, or `off`
-  (case-insensitive) to disable OIDC and fall back to the legacy API-key
-  browser sign-in flow.
 - `VIBE_AUTH_MECHANISM` - Set to `api_key` for a one-off API-key override on
   that invocation without changing `$VIBE_HOME/auth_mechanism.json` (useful
   when explicit OIDC sign-in ignores an exported shell `MISTRAL_API_KEY`).
 - `VIBE_TOKEN_STORE` - Select where OIDC and MCP OAuth tokens are stored:
   `keyring` (OS keyring only), `file` (`0600` JSON files under `$VIBE_HOME`),
-  or `memory` (process-local, discarded on exit). When unset (default), Vibe
+  or `memory` (kept in the app server's memory, shared app server included, and
+  discarded when it exits). When unset (default), Vibe
   uses the OS keyring when a usable backend is available and falls back to the
-  `file` store on headless hosts. On Windows, the keyring holds only a key for
-  OIDC tokens; the tokens themselves are encrypted in
-  `$VIBE_HOME/oidc_tokens.sealed.json`, so each `VIBE_HOME` has its own sign-in.
+  `file` store on headless hosts, on Linux when Secret Service fails at runtime
+  during OIDC writes or when the Linux keyring is locked in a headless or SSH
+  session (local GUI desktop Linux sessions with a locked keyring stay
+  fail-closed until unlocked or overridden with `VIBE_TOKEN_STORE=file` /
+  `memory`), and on macOS over SSH when the macOS Keychain is locked or
+  unavailable for OIDC writes (local GUI macOS sessions and explicit
+  `VIBE_TOKEN_STORE=keyring` stay fail-closed). On
+  Windows, the keyring holds only a key for OIDC tokens; the tokens themselves
+  are encrypted in `$VIBE_HOME/oidc_tokens.sealed.json`, so each `VIBE_HOME`
+  has its own sign-in.
+- `VIBE_SKIP_KEYRING_SIGN_OUT` - Set to `1` (or `true`, `yes`, `on`) as a
+  one-off command-line environment variable during sign-out to downgrade failed
+  OS keyring read/delete steps to warnings so local file/memory OIDC tokens,
+  `$VIBE_HOME/.env` API keys, and persisted auth state can still be cleared
+  when the OS keyring stays inaccessible. A working OS keyring is still read,
+  revoked, and cleared normally. When a keyring step is skipped on failure, any
+  credentials still stored in the OS keyring are **not** removed or revoked and
+  will sign you back in once the keyring works again; delete them manually once
+  the keyring is accessible:
+  - **macOS**: delete `ai.mistral.vibe.oidc` (OIDC tokens) and `ai.mistral.vibe`
+    / legacy `vibe` (API keys) in **Keychain Access**.
+  - **Windows**: delete `ai.mistral.vibe.oidc` and `ai.mistral.vibe` / legacy
+    `vibe` in **Credential Manager**.
+  - **Linux**: delete those entries in **Seahorse**, or run
+    `secret-tool clear service ai.mistral.vibe.oidc` (and
+    `secret-tool clear service ai.mistral.vibe` /
+    `secret-tool clear service vibe` for API keys).
+  Do **not** persist `VIBE_SKIP_KEYRING_SIGN_OUT` in `$VIBE_HOME/.env`.
 - `MISTRAL_API_KEY` - API key for Mistral provider
 - `VIBE_ACTIVE_MODEL` - Override active model
 - `VIBE_*` - Any config field can be overridden with the `VIBE_` prefix
@@ -1622,6 +1731,12 @@ of matching user-invocable skills, with the same scope prefix.
   pause before showing tool-approval / ask-user-question dialogs (default:
   `1000`). Set to `0` to disable. Negative or non-numeric values fall back
   to the default.
+- `VIBE_DISABLE_CLIENT_HOOKS` - When set to `1`, `true`, or `yes`
+  (case-insensitive) in the app-server process environment, rejects
+  `capabilities.clientHookDefinitions` during `initialize` and disables
+  client-callback lifecycle hooks (`hooks/invoke`) for that server process.
+  Per-process switch controlled by whoever launches the app server, not a
+  fleet-wide or managed admin kill switch.
 
 ## API Keys (.env file)
 

@@ -39,7 +39,7 @@ pub fn footer_usage(app: &App) -> Option<Usage> {
 }
 
 /// Whether the active model's account is a Vibe key's chat plan, the one billing gauges.
-fn vibe_key(app: &App) -> bool {
+pub(crate) fn vibe_key(app: &App) -> bool {
     app.whoami
         .hit(account_model(app))
         .and_then(|reads| reads.account.pointer("/plan/kind"))
@@ -91,7 +91,8 @@ pub fn needs_auth_read(app: &App, model: &str) -> bool {
         .is_none_or(|cached| cached.auth.is_none())
 }
 
-fn read(app: &mut App, client: &Arc<Client>) {
+/// Re-read the account for the active model; its answer lands in [`apply`].
+pub fn read(app: &mut App, client: &Arc<Client>) {
     let Some(session_id) = app.session.session_id.clone() else {
         return;
     };

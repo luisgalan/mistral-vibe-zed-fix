@@ -42,6 +42,8 @@ class QueueAdapter(Protocol):
 
     def queue_compacting(self) -> bool: ...
 
+    def queue_running_shell(self) -> bool: ...
+
     async def start_queued_turn_params(self, params: TurnStartParams) -> str:
         """Start a prepared Turn the queue opens; returns its Turn ID."""
         ...
@@ -51,6 +53,8 @@ class QueueAdapter(Protocol):
     async def inject_queued_context(self, params: ContextInjectParams) -> None: ...
 
     async def history_has_entry(self, entry_id: str) -> bool: ...
+
+    async def history_has_steer(self, *, turn_id: str, entry_id: str) -> bool: ...
 
     async def settle_before_queued_turn(self, queue_item_id: str) -> None: ...
 
@@ -80,6 +84,9 @@ class QueueBridge:
 
     def compacting(self) -> bool:
         return self.adapter.queue_compacting()
+
+    def running_shell(self) -> bool:
+        return self.adapter.queue_running_shell()
 
     async def start_queued_turn(self, item: QueuedItem, key: str) -> StartedTurn:
         entry = _user_entry(item)
@@ -138,6 +145,9 @@ class QueueBridge:
 
     async def was_taken(self, entry_id: str, queue_item_id: str) -> bool:
         return await self.adapter.history_has_entry(entry_id)
+
+    async def steer_taken(self, entry_id: str, turn_id: str) -> bool:
+        return await self.adapter.history_has_steer(turn_id=turn_id, entry_id=entry_id)
 
     # -- QueueHost -------------------------------------------------------------
 

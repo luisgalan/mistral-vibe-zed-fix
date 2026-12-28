@@ -512,7 +512,7 @@ async def test_a_detached_starters_task_and_messages_are_delegated_requests(
     assert task is not None
     assert (task.text, task.delegated) == ("Tidy up", True)
     assert message is not None
-    assert message.text.endswith("Now the docs")
+    assert message.text.endswith("Now the docs\n</session_message>")
     assert message.delegated
     await host.shutdown()
 
@@ -647,7 +647,7 @@ async def test_a_message_from_a_starter_that_was_cleared_is_a_delegated_request(
     # Assert
     request = host._host.request_in_force(child.session_id)
     assert request is not None
-    assert request.text.endswith("Now the docs")
+    assert request.text.endswith("Now the docs\n</session_message>")
     assert request.delegated
     await host.shutdown()
 
@@ -4595,22 +4595,24 @@ async def test_an_approval_whose_close_was_missed_is_forgotten_with_its_turn(
     # Prepare
     _asks_approval(respx_mock, then="Checked.")
     peers = _Peers()
-    host = _host(tmp_path, peers, asks=True)
     monkeypatch.setattr(
         _session_follower.SessionFollower,
         "report_callback_resolved",
         lambda _self, _raw, *_args, **_kwargs: None,
     )
+    host = _host(tmp_path, peers, asks=True)
+    try:
+        # Do
+        child = await _bot_task(host)
+        await _until(lambda: bool(peers.bot_approvals))
+        await _approve(child)
+        await _settled(child)
 
-    # Do
-    child = await _bot_task(host)
-    await _until(lambda: bool(peers.bot_approvals))
-    await _approve(child)
-    await _settled(child)
-
-    # Assert
-    assert [p.state for p in peers.bot_approvals] == ["pending"]
-    assert child._bot_approvals == {} and child._bot_approvals_told == {}
+        # Assert
+        assert [p.state for p in peers.bot_approvals] == ["pending"]
+        assert child._bot_approvals == {} and child._bot_approvals_told == {}
+    finally:
+        await host.shutdown()
 
 
 def _asks_approval(

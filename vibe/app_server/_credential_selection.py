@@ -7,26 +7,29 @@ connection initializes:
 - a Desktop connection without its own credential is refused with
   ``credential_unavailable`` — never reading the CLI keyring or an API key;
 - a CLI client (``cli``, ``programmatic``, ``acp``) binds the persisted setup
-  auth mechanism (``oidc`` or ``api_key``), falling back to the rollout flag
-  when no setup choice has been persisted yet.
+  auth mechanism (``oidc`` or ``api_key``), defaulting to OIDC when an OIDC
+  client registration exists and no setup choice has been persisted yet.
 
-Once bound on a connection, rollout flag changes or another CLI's setup do not
-silently switch that connection to a different mechanism. Only an explicit
-setup action on that connection rebinds it.
+Once bound on a connection, another CLI's setup does not silently switch that
+connection to a different mechanism. Only an explicit setup action on that
+connection rebinds it.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import partial
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from vibe.app_server._connection_protocol import ClientInfo
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
+    AuthTelemetry,
     PlatformCredentialIdentity,
     PlatformCredentialProvider,
     PlatformCredentialRequired,
     PlatformCredentialResult,
+    PlatformCredentialSnapshot,
     PlatformCredentialTarget,
     TelemetryAuthMechanismSource,
 )
@@ -36,11 +39,20 @@ from vibe.setup.auth._auth_mechanism import (
     AuthMechanismSource,
     ResolvedAuthMechanism,
     effective_cli_auth_mechanism,
+    env_auth_mechanism_override,
     read_persisted_auth_mechanism,
+    read_persisted_auth_mechanism_with_source,
     resolve_cli_auth_mechanism,
 )
 from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 from vibe.utils.keyring_reads import after_keyring_reads
+from vibe.utils.session_environment import session_variables
+
+if TYPE_CHECKING:
+    from vibe.setup.auth._cli_oidc_platform_credentials import (
+        CliOidcPlatformCredentialProvider,
+    )
+from vibe.setup.auth._oidc_config import oidc_enabled
 
 _CLI_ENTRYPOINTS = frozenset({"cli", "programmatic", "acp"})
 # How long a CLI connection's ``initialize`` waits for the keyring reads that
@@ -81,9 +93,26 @@ def select_platform_credentials(
     api_key_env_var: str,
     cli_mechanism: AuthMechanism | None = None,
     cli_mechanism_source: AuthMechanismSource | None = None,
+    extension_prefer_oidc: bool | None = None,
 ) -> PlatformCredentialProvider:
     if connection is not None:
         return connection
+    if _uses_extension_credentials(client, api_key_env_var):
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+        )
+
+        # The VS Code extension authenticates with its persisted API key while
+        # unmigrated (and always on custom/on-prem consoles or explicit
+        # ``VIBE_AUTH_MECHANISM=api_key`` overrides), and prefers its OIDC
+        # session first on public Mistral SaaS once ``auth_mechanism.json``
+        # records an explicit ``oidc`` choice so a leftover shell or
+        # unremovable key cannot hijack a migrated user back to API-key mode.
+        return ExtensionCredentialProvider(
+            ApiKeyPlatformCredentialProvider(api_key_env_var, bypass_oidc=True),
+            CliOidcPlatformCredentialProvider(tenants),
+            prefer_oidc=extension_prefer_oidc,
+        )
     if client is not None and client.entrypoint == "desktop":
         return DesktopCredentialUnavailable()
     mechanism_source: TelemetryAuthMechanismSource | None = (
@@ -111,6 +140,210 @@ def select_platform_credentials(
         bypass_oidc=not _is_cli(client) or cli_mechanism is AuthMechanism.API_KEY,
         mechanism_source=mechanism_source,
     )
+
+
+def _has_extension_key_fallback(environ: Mapping[str, str] | None = None) -> bool:
+    env = session_variables() if environ is None else environ
+    raw = env.get("VIBE_EXTENSION_KEY_FALLBACK", "")
+    return raw.strip().lower() in {"1", "true"}
+
+
+def is_vscode_extension_connection(
+    client: ClientInfo | None,
+    *,
+    has_connection_credentials: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether a connection is the VS Code extension without host-provided
+    connection credentials.
+
+    Recognizes both the dedicated ``"vscode"`` entrypoint and the transitional
+    ``1.30.x`` ``"desktop"`` + ``VIBE_EXTENSION_KEY_FALLBACK`` pairing.
+    Electron Desktop (``"desktop"`` without ``VIBE_EXTENSION_KEY_FALLBACK``)
+    is never matched.
+    """
+    if has_connection_credentials or client is None:
+        return False
+    if client.entrypoint == "vscode":
+        return True
+    return client.entrypoint == "desktop" and _has_extension_key_fallback(environ)
+
+
+def _uses_extension_credentials(
+    client: ClientInfo | None, api_key_env_var: str
+) -> bool:
+    if not _is_mistral_env_var(api_key_env_var) or not oidc_enabled():
+        return False
+    return is_vscode_extension_connection(client)
+
+
+def _uses_extension_oidc(api_key_env_var: str) -> bool:
+    """A transitional ``desktop`` connection riding the sign-in surface the
+    Vibe extension sets up: older extension builds (``1.30.x``) declare
+    ``clientInfo.entrypoint: "desktop"`` and spawn their app server with
+    ``VIBE_EXTENSION_KEY_FALLBACK``, which nothing else sets. Newer builds
+    declare ``clientInfo.entrypoint: "vscode"`` directly.
+    """
+    if (api_key_env_var or MISTRAL_API_KEY_ENV) != MISTRAL_API_KEY_ENV:
+        return False
+    return oidc_enabled() and _has_extension_key_fallback()
+
+
+def _is_public_mistral_saas_target(base_url: str | None) -> bool:
+    """Whether ``base_url`` (and active OIDC/console env) targets public
+    Mistral SaaS, where an explicit persisted OIDC choice takes precedence.
+    """
+    from vibe.core.config._defaults import DEFAULT_MISTRAL_SERVER_URL
+    from vibe.setup.auth._cli_oidc_platform_credentials import destination_allowed
+    from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+    from vibe.setup.auth.onboarding_context import pinned_console_url_from_env
+
+    if pinned_console_url_from_env() is not None:
+        return False
+    try:
+        oidc_config = OidcConfig.from_env()
+    except OidcError:
+        return False
+    if oidc_config.audience.rstrip("/") != DEFAULT_MISTRAL_SERVER_URL:
+        return False
+    if base_url is None:
+        return True
+    return destination_allowed(oidc_config, base_url)
+
+
+def _resolve_extension_prefer_oidc(
+    *,
+    mechanism: AuthMechanism | None = None,
+    mechanism_source: AuthMechanismSource | None = None,
+) -> bool:
+    """Decide once whether a VS Code extension provider prefers OIDC first.
+
+    Honors ``VIBE_AUTH_MECHANISM=api_key`` unconditionally. Otherwise requires
+    an explicit ``AuthMechanism.OIDC`` choice — either supplied by an explicit
+    rebind on the connection or read once from ``auth_mechanism.json``.
+    """
+    if env_auth_mechanism_override() is AuthMechanism.API_KEY:
+        return False
+    if mechanism is not None:
+        return mechanism is AuthMechanism.OIDC and (
+            mechanism_source is None or mechanism_source is AuthMechanismSource.EXPLICIT
+        )
+    persisted = read_persisted_auth_mechanism_with_source()
+    return (
+        persisted is not None
+        and persisted.mechanism is AuthMechanism.OIDC
+        and persisted.source is AuthMechanismSource.EXPLICIT
+    )
+
+
+class ExtensionCredentialProvider:
+    """The VS Code extension's credential provider.
+
+    Precedence (bound once at provider construction so concurrent CLI setup in
+    another process never silently flips an open VS Code connection):
+    - When bound to explicit OIDC (``auth_mechanism.json`` held explicit
+      ``oidc`` at init or this connection explicitly selected OIDC), with no
+      ``VIBE_AUTH_MECHANISM=api_key`` override, and the target is public
+      Mistral SaaS, OIDC takes precedence so a leftover shell or unremovable
+      API key cannot hijack a migrated user back to API-key mode.
+    - Otherwise (unmigrated extension users with no explicit persisted
+      ``oidc``, explicit ``VIBE_AUTH_MECHANISM=api_key`` overrides, or
+      custom/on-prem/MAIS consoles), the persisted API key takes precedence
+      with OIDC only as a fallback when no API key resolves.
+
+    Rejections route to whichever provider minted the observed credential.
+    """
+
+    def __init__(
+        self,
+        api_key: ApiKeyPlatformCredentialProvider,
+        oidc: CliOidcPlatformCredentialProvider,
+        *,
+        prefer_oidc: bool | None = None,
+    ) -> None:
+        self._api_key = api_key
+        self._oidc = oidc
+        self._prefer_oidc = (
+            _resolve_extension_prefer_oidc() if prefer_oidc is None else prefer_oidc
+        )
+
+    def _prefers_oidc_first(self, base_url: str | None = None) -> bool:
+        if not self._prefer_oidc:
+            return False
+        return _is_public_mistral_saas_target(base_url)
+
+    def prefers_oidc_for(self, base_url: str | None = None) -> bool:
+        """Whether OIDC takes precedence over API-key auth for ``base_url``."""
+        return self._prefers_oidc_first(base_url)
+
+    async def resolve(
+        self, target: PlatformCredentialTarget
+    ) -> PlatformCredentialResult:
+        if self._prefers_oidc_first(target.base_url):
+            return await self._oidc.resolve(target)
+        result = await self._api_key.resolve(target)
+        if isinstance(result, PlatformCredentialSnapshot) and result.kind == "api_key":
+            return result
+        return await self._oidc.resolve(target)
+
+    async def reject(
+        self,
+        target: PlatformCredentialTarget,
+        *,
+        observed: PlatformCredentialIdentity,
+        reason: Literal["http_unauthorized"],
+    ) -> PlatformCredentialResult:
+        if observed.cache_namespace.startswith("api_key:"):
+            return await self._api_key.reject(target, observed=observed, reason=reason)
+        return await self._oidc.reject(target, observed=observed, reason=reason)
+
+    def has_credential(self) -> bool:
+        return self._oidc.has_credential() or self._api_key.has_credential()
+
+    def auth_telemetry_for(self, base_url: str) -> AuthTelemetry | None:
+        return self._auth_telemetry(base_url)
+
+    def auth_telemetry(self) -> AuthTelemetry | None:
+        return self._auth_telemetry(None)
+
+    def _auth_telemetry(self, base_url: str | None) -> AuthTelemetry | None:
+        if self._prefers_oidc_first(base_url):
+            return AuthTelemetry(
+                auth_mechanism="oidc",
+                auth_mechanism_source="explicit",
+                credential_source="cli_oidc",
+            )
+        api_key_telemetry = self._api_key.auth_telemetry()
+        if api_key_telemetry is not None:
+            return api_key_telemetry
+        if self._oidc.has_credential() and (
+            base_url is None or _is_public_mistral_saas_target(base_url)
+        ):
+            return self._oidc.auth_telemetry()
+        return None
+
+    def cached_principal_for(self, base_url: str) -> str | None:
+        return self._cached_principal(base_url)
+
+    def cached_principal(self) -> str | None:
+        return self._cached_principal(None)
+
+    def _cached_principal(self, base_url: str | None) -> str | None:
+        if self._prefers_oidc_first(base_url):
+            return self._oidc.cached_principal()
+        principal = self._api_key.cached_principal()
+        if principal is not None:
+            return principal
+        if base_url is not None and not _is_public_mistral_saas_target(base_url):
+            return None
+        return self._oidc.cached_principal()
+
+    def known_oidc_principals(self) -> set[str]:
+        return self._oidc.known_principals()
+
+    def invalidate_oidc(self) -> None:
+        """Withhold the borrowed OIDC session's tokens on this connection."""
+        self._oidc.invalidate()
 
 
 class DesktopCredentialUnavailable:
@@ -178,15 +411,19 @@ class ConnectionCredentialSelection:
     """One connection's ``PlatformCredentialFactory``.
 
     Binds the connection's CLI authentication mechanism (``api_key`` or
-    ``oidc``) at initialization so rollout flag changes or concurrent setup
-    changes in another connection/process never silently switch this
-    connection's mechanism.
+    ``oidc``) — and, for VS Code extension connections, whether OIDC takes
+    precedence over API-key auth — at initialization so rollout flag changes or
+    concurrent setup changes in another connection/process never silently
+    switch this connection's mechanism.
 
     The CLI OIDC provider is built once per connection (or per explicit
     rebind) and kept, so tokens the platform refused stay withheld for the
-    connection's lifetime instead of one call. An API-key provider is still
-    built afresh on every call, preserving operation-scoped key reads and
-    rejection behavior.
+    connection's lifetime instead of one call. The extension's provider is
+    kept the same way: its borrowed OIDC session must retain its
+    withheld/refreshed state across calls, or a token the platform just
+    refused is sent again and the no-re-refresh window never applies. An
+    API-key provider is still built afresh on every call, preserving
+    operation-scoped key reads and rejection behavior.
 
     An explicit setup change on this connection calls :meth:`select_mechanism`
     to rebind this connection deliberately without affecting other connections.
@@ -206,6 +443,7 @@ class ConnectionCredentialSelection:
         self._tenants = tenants
         self._cli_mechanism: AuthMechanism | None = None
         self._cli_mechanism_source: AuthMechanismSource | None = None
+        self._extension_prefer_oidc: bool | None = None
         if is_cli_connection(client, has_connection_credentials=connection is not None):
             if cli_mechanism is not None:
                 self._cli_mechanism = cli_mechanism
@@ -224,7 +462,12 @@ class ConnectionCredentialSelection:
                     )
                 self._cli_mechanism = resolved.mechanism
                 self._cli_mechanism_source = resolved.source
+        elif is_vscode_extension_connection(
+            client, has_connection_credentials=connection is not None
+        ):
+            self._extension_prefer_oidc = _resolve_extension_prefer_oidc()
         self._cli_oidc: PlatformCredentialProvider | None = None
+        self._extension: PlatformCredentialProvider | None = None
 
     @property
     def cli_mechanism(self) -> AuthMechanism | None:
@@ -245,13 +488,22 @@ class ConnectionCredentialSelection:
         )
 
     def select_mechanism(self, mechanism: AuthMechanism) -> AuthMechanism | None:
-        """Deliberately switch this CLI connection's bound authentication mechanism.
+        """Deliberately switch this CLI or VS Code connection's auth binding.
 
-        Desktop and non-CLI connections ignore CLI setup mechanism changes:
-        Desktop always keeps its own OIDC credential source. Returns the
-        connection's bound CLI mechanism, or ``None`` when this connection is
-        not CLI-bound.
+        Electron Desktop and host-credentialed connections ignore CLI setup
+        mechanism changes: Desktop always keeps its own OIDC credential source.
+        VS Code extension connections drop their cached extension provider so
+        the updated persisted mechanism takes effect immediately and migration
+        cleanup/rollback receives the bound mechanism.
         """
+        if is_vscode_extension_connection(
+            self._client, has_connection_credentials=self._connection is not None
+        ):
+            self._extension_prefer_oidc = _resolve_extension_prefer_oidc(
+                mechanism=mechanism, mechanism_source=AuthMechanismSource.EXPLICIT
+            )
+            self._extension = None
+            return mechanism
         if not is_cli_connection(
             self._client, has_connection_credentials=self._connection is not None
         ):
@@ -265,6 +517,12 @@ class ConnectionCredentialSelection:
             self._cli_oidc = None
         return self._cli_mechanism
 
+    def _uses_extension(self, api_key_env_var: str) -> bool:
+        """Whether this connection uses ``ExtensionCredentialProvider``."""
+        return self._connection is None and _uses_extension_credentials(
+            self._client, api_key_env_var
+        )
+
     def rebind_cli_mechanism(
         self, resolved: ResolvedAuthMechanism | None = None
     ) -> AuthMechanism | None:
@@ -276,6 +534,18 @@ class ConnectionCredentialSelection:
         new bound CLI mechanism, or ``None`` when this connection is not
         CLI-bound.
         """
+        if is_vscode_extension_connection(
+            self._client, has_connection_credentials=self._connection is not None
+        ):
+            self._extension_prefer_oidc = (
+                _resolve_extension_prefer_oidc(
+                    mechanism=resolved.mechanism, mechanism_source=resolved.source
+                )
+                if resolved is not None
+                else _resolve_extension_prefer_oidc()
+            )
+            self._extension = None
+            return None
         if not is_cli_connection(
             self._client, has_connection_credentials=self._connection is not None
         ):
@@ -296,6 +566,10 @@ class ConnectionCredentialSelection:
             if self._cli_oidc is None:
                 self._cli_oidc = self._select(api_key_env_var)
             return self._cli_oidc
+        if self._uses_extension(api_key_env_var):
+            if self._extension is None:
+                self._extension = self._select(api_key_env_var)
+            return self._extension
         return self._select(api_key_env_var)
 
     def known_cli_oidc_principals(self, *, include_unbound: bool = False) -> set[str]:
@@ -309,25 +583,37 @@ class ConnectionCredentialSelection:
         if isinstance(self._cli_oidc, CachedPrincipal):
             principal = self._cli_oidc.cached_principal()
             return {principal} if principal is not None else set()
+        if isinstance(self._extension, ExtensionCredentialProvider):
+            return self._extension.known_oidc_principals()
         if self.uses_cli_oidc() or (
             include_unbound
-            and is_cli_connection(
-                self._client, has_connection_credentials=self._connection is not None
+            and (
+                is_cli_connection(
+                    self._client,
+                    has_connection_credentials=self._connection is not None,
+                )
+                or is_vscode_extension_connection(
+                    self._client,
+                    has_connection_credentials=self._connection is not None,
+                )
             )
         ):
             return CliOidcPlatformCredentialProvider(self._tenants).known_principals()
         return set()
 
     def invalidate_cli_oidc(self) -> None:
-        if self._cli_oidc is None:
+        cached = self._cli_oidc if self._cli_oidc is not None else self._extension
+        if cached is None:
             self._tenants.invalidate()
             return
         from vibe.setup.auth._cli_oidc_platform_credentials import (
             CliOidcPlatformCredentialProvider,
         )
 
-        if isinstance(self._cli_oidc, CliOidcPlatformCredentialProvider):
-            self._cli_oidc.invalidate()
+        if isinstance(cached, CliOidcPlatformCredentialProvider):
+            cached.invalidate()
+        elif isinstance(cached, ExtensionCredentialProvider):
+            cached.invalidate_oidc()
         else:
             self._tenants.invalidate()
 
@@ -339,6 +625,7 @@ class ConnectionCredentialSelection:
             api_key_env_var=api_key_env_var,
             cli_mechanism=self._cli_mechanism,
             cli_mechanism_source=self._cli_mechanism_source,
+            extension_prefer_oidc=self._extension_prefer_oidc,
         )
 
 
@@ -357,9 +644,11 @@ __all__ = [
     "AuthMechanismSource",
     "ConnectionCredentialSelection",
     "DesktopCredentialUnavailable",
+    "ExtensionCredentialProvider",
     "ResolvedAuthMechanism",
     "cli_process_credentials",
     "is_cli_connection",
+    "is_vscode_extension_connection",
     "select_platform_credentials",
     "uses_cli_oidc",
 ]

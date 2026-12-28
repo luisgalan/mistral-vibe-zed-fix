@@ -131,6 +131,7 @@ from mistralai_vibe_local_harness.vibe._local_actions import (
     ProvidedToolExecutor,
     ProvidedToolExecutorFactory,
 )
+from mistralai_vibe_local_harness.vibe._mcp_command import stdio_command
 from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCP_DISCOVERY_PENDING,
     MCPAuthorizationProvider,
@@ -138,6 +139,7 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPAuthorizationRequired,
     MCPAuthorizationSnapshot,
     MCPClientInfo,
+    MCPCommandNotFound,
     MCPDescriptorCachePolicy,
     MCPHTTPTransportPolicy,
     MCPRouteSnapshot,
@@ -162,6 +164,7 @@ from mistralai_vibe_local_harness.vibe._route_profile import (
     adapter_capabilities,
     compile_route_profile,
     default_model_facts,
+    is_public_mistral_api,
     rust_input_modalities,
     rust_model_facts,
 )
@@ -174,15 +177,19 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalRuntimeAdapterPorts,
     MalformedToolCallsTelemetry,
     ModelRequest,
+    OversizedResultPolicy,
     PathSpace,
+    ProviderDeltaObserver,
     ProviderRetry,
     ProviderRetryObserver,
+    ProviderStreamDelta,
     RequestSentTelemetry,
     SessionConfig,
     SessionWorkspace,
     ToolApprovalMode,
     output_room,
 )
+from mistralai_vibe_local_harness.vibe._sampling_refusal import without_refused_sampling
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SANDBOX_FAILURES,
     SANDBOX_UNAVAILABLE_CODE,
@@ -225,7 +232,10 @@ from mistralai_vibe_local_harness.vibe._summary_checkpoint import (
     summary_checkpoint_details,
 )
 from mistralai_vibe_local_harness.vibe._system_instructions import (
+    HEADLESS_PROCESS_HANDOFF_GUIDANCE,
+    IMAGE_GUIDANCE,
     build_vibe_code_system_instructions,
+    with_image_guidance,
     with_shell_guidance,
 )
 from mistralai_vibe_local_harness.vibe._tool_policy import (
@@ -251,6 +261,8 @@ __all__ = [
     "DEFAULT_SMART_APPROVE_MODEL",
     "FILE_SYSTEM",
     "GATE_EVENT_TYPE",
+    "HEADLESS_PROCESS_HANDOFF_GUIDANCE",
+    "IMAGE_GUIDANCE",
     "INVALID_API_KEY_MESSAGE",
     "MCP_DISCOVERY_PENDING",
     "SANDBOX_FAILURES",
@@ -341,6 +353,7 @@ __all__ = [
     "MCPAuthorizationRequired",
     "MCPAuthorizationSnapshot",
     "MCPClientInfo",
+    "MCPCommandNotFound",
     "MCPDescriptorCachePolicy",
     "MCPDiscoveryFlights",
     "MCPHTTPTransportPolicy",
@@ -353,6 +366,7 @@ __all__ = [
     "McpStdioPoolPolicy",
     "ModelRequest",
     "ModelRiskClassifier",
+    "OversizedResultPolicy",
     "PathSpace",
     "PostAgentTurnHookHandler",
     "PostLlmCallHookHandler",
@@ -370,9 +384,11 @@ __all__ = [
     "ProviderCredentialProvider",
     "ProviderCredentialResult",
     "ProviderCredentialSnapshot",
+    "ProviderDeltaObserver",
     "ProviderRejectionReason",
     "ProviderRetry",
     "ProviderRetryObserver",
+    "ProviderStreamDelta",
     "PublicHistoryEntry",
     "RequestInForce",
     "RequestSentTelemetry",
@@ -429,6 +445,7 @@ __all__ = [
     "default_tool_risk_classifier",
     "execute_utility_completion",
     "invalid_api_key_message",
+    "is_public_mistral_api",
     "judged_request",
     "output_room",
     "protected_target",
@@ -437,9 +454,12 @@ __all__ = [
     "rust_model_facts",
     "sandbox_path",
     "sent_reasoning",
+    "stdio_command",
     "store_read_caller",
     "summary_checkpoint_details",
     "tool_catalog_for_config",
+    "with_image_guidance",
     "with_shell_guidance",
+    "without_refused_sampling",
     "writes_protected_file",
 ]

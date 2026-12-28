@@ -97,7 +97,10 @@ const CATALOG: &[Entry] = &[
     tip("long-paste", Gate::Always, "Click a sent `[Pasted N characters]` placeholder to show the paste in full or collapse it."),
     tip("queue", Gate::Always, "Send a message while Vibe works to queue it; press `↑` while busy to edit queued prompts."),
     tip("paste-image", Gate::Images, PASTE_IMAGE_TIP),
+    tip("btw", Gate::Always, "Ask `/btw <question>` for a side answer while the agent works, kept out of the chat.").unless_ran(&["/btw"]),
     tip("context", Gate::Always, "Run `/context` (or click the `ctx` gauge) to inspect what fills your context window.").unless_ran(&["/context"]),
+    tip("scratchpad", Gate::Always, "Run `/scratchpad` to read the notes the agent keeps, without asking the model.").unless_ran(&["/scratchpad"]),
+    tip("usage", Gate::Always, "Run `/usage` (or click the `usage` gauge) to see your Vibe plan usage and when it resets.").unless_ran(&["/usage"]),
     tip("goal", Gate::Always, "Run `/goal <objective>` to let Vibe keep working autonomously until the task is done.").unless_ran(&["/goal"]),
     tip("loop", Gate::Always, "Run `/loop` to schedule recurring prompts or manage active loops.").unless_ran(&["/loop"]),
     tip("skills", Gate::Always, "Run `/skills` to browse, enable, disable, or create reusable agent skills.").unless_ran(&["/skills"]),
@@ -108,6 +111,7 @@ const CATALOG: &[Entry] = &[
     tip("voice", Gate::VoiceOff, "Run `/voice` to enable voice dictation, then press `Ctrl+T` to record.").unless_ran(&["/voice"]),
     tip("collapse-turns", Gate::CollapseTurnDetailsOff, "Enable `collapse_turn_details` in `/config` to fold finished turns into a compact summary."),
     tip("vim", Gate::VimOff, "Enable `vim_keybindings` in `/config` to edit prompts with Vim Normal and Insert modes."),
+    tip("login", Gate::Always, "Run `/login` anytime to sign in or switch your Mistral account without leaving Vibe.").unless_ran(&["/login"]),
     tip("disable-hints", Gate::Always, "Disable these tips anytime by setting `enable_user_hints = false` in `/config`."),
 ];
 
